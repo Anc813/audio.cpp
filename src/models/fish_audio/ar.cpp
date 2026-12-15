@@ -319,21 +319,24 @@ bool is_semantic_token(const FishAudioConfig & config, int32_t token) {
     return token >= config.semantic_start_token_id && token <= config.semantic_end_token_id;
 }
 
-std::vector<float> build_slow_embeddings(
+std::vector<float> build_slow_embeddings_slice(
     const FishAudioConfig & config,
     const FishDualARWeights & weights,
     const int32_t * matrix,
-    int64_t steps) {
+    int64_t total_steps,
+    int64_t start_step,
+    int64_t count) {
     const int64_t rows = config.fast.num_codebooks + 1;
     const int64_t hidden = config.text.dim;
-    std::vector<float> out(static_cast<size_t>(steps * hidden), 0.0F);
+    std::vector<float> out(static_cast<size_t>(count * hidden), 0.0F);
     const float semantic_scale = 1.0F / std::sqrt(static_cast<float>(rows));
-    for (int64_t step = 0; step < steps; ++step) {
+    for (int64_t i = 0; i < count; ++i) {
+        const int64_t step = start_step + i;
         const int32_t token = matrix[step];
         auto row = lookup_row(weights.text_embedding_host, token, hidden);
         if (is_semantic_token(config, token)) {
             for (int64_t codebook = 0; codebook < config.fast.num_codebooks; ++codebook) {
-                const int32_t code = matrix[(codebook + 1) * steps + step];
+                const int32_t code = matrix[(codebook + 1) * total_steps + step];
                 add_row(
                     weights.codebook_embedding_host,
                     codebook * config.fast.vocab_size + code,
@@ -344,9 +347,17 @@ std::vector<float> build_slow_embeddings(
                 value *= semantic_scale;
             }
         }
-        std::copy(row.begin(), row.end(), out.begin() + static_cast<std::ptrdiff_t>(step * hidden));
+        std::copy(row.begin(), row.end(), out.begin() + static_cast<std::ptrdiff_t>(i * hidden));
     }
     return out;
+}
+
+std::vector<float> build_slow_embeddings(
+    const FishAudioConfig & config,
+    const FishDualARWeights & weights,
+    const int32_t * matrix,
+    int64_t steps) {
+    return build_slow_embeddings_slice(config, weights, matrix, steps, 0, steps);
 }
 
 std::vector<float> build_slow_embedding_for_frame(
@@ -672,7 +683,16 @@ std::vector<float> apply_semantic_bias(
 core::TensorValue make_fish_causal_mask(
     core::ModuleBuildContext &,
     core::ConstantTensorCache & constants,
-    int64_t steps) {
+    int64_t steps,
+    int64_t prefix_steps = 0) {
+    if (prefix_steps > 0) {
+        auto values = modules::causal_suffix_mask_values(1, steps, prefix_steps);
+        return constants.make_tensor(
+            core::TensorShape::from_dims({1, 1, steps, prefix_steps + steps}),
+            GGML_TYPE_F16,
+            values.data(),
+            values.size() * sizeof(ggml_fp16_t));
+    }
     auto values = modules::causal_prefill_mask_values(1, steps);
     return constants.make_tensor(
         core::TensorShape::from_dims({1, 1, steps, steps}),
@@ -694,15 +714,26 @@ FishCausalDecoderOutputs build_fish_causal_decoder(
     const core::TensorValue & positions,
     const modules::CausalDecoderWeights & weights,
     const modules::CausalDecoderConfig & config,
-    bool norm_fastlayer_input) {
-    auto mask = make_fish_causal_mask(ctx, constants, input.shape.dims[1]);
+    bool norm_fastlayer_input,
+    const std::vector<core::TensorValue> * prefix_keys = nullptr,
+    const std::vector<core::TensorValue> * prefix_values = nullptr,
+    int64_t prefix_steps = 0) {
+    auto mask = make_fish_causal_mask(ctx, constants, input.shape.dims[1], prefix_steps);
     auto x = input;
     modules::DecoderStackState state;
     state.layers.reserve(weights.stack.layers.size());
-    const auto layer_config = modules::decoder_layer_config_from_stack(config.stack);
+    auto layer_config = modules::decoder_layer_config_from_stack(config.stack);
+    if (prefix_steps > 0) {
+        layer_config.runtime.attention.prefix_mode = modules::DecoderPrefixAttentionMode::FlashWithPrefix;
+    }
     const modules::DecoderLayerModule layer_module(layer_config);
-    for (const auto & layer : weights.stack.layers) {
-        auto out = layer_module.build(ctx, x, positions, layer, std::nullopt, std::nullopt, mask);
+    for (size_t layer_index = 0; layer_index < weights.stack.layers.size(); ++layer_index) {
+        const auto & layer = weights.stack.layers[layer_index];
+        const std::optional<core::TensorValue> p_key =
+            (prefix_steps > 0 && prefix_keys != nullptr) ? std::optional<core::TensorValue>((*prefix_keys)[layer_index]) : std::nullopt;
+        const std::optional<core::TensorValue> p_val =
+            (prefix_steps > 0 && prefix_values != nullptr) ? std::optional<core::TensorValue>((*prefix_values)[layer_index]) : std::nullopt;
+        auto out = layer_module.build(ctx, x, positions, layer, p_key, p_val, mask);
         x = out.output;
         auto state_key = core::wrap_tensor(ggml_dup(ctx.ggml, out.key.tensor), out.key.shape, out.key.type);
         auto state_value = core::wrap_tensor(ggml_dup(ctx.ggml, out.value.tensor), out.value.shape, out.value.type);
@@ -976,6 +1007,7 @@ public:
         batch_fast_graph_.reset();
 #endif
         prefill_graph_.reset();
+        prefix_cache_.reset();
         step_graph_.reset();
         fast_graph_.reset();
         runtime_.reset();
@@ -1109,16 +1141,25 @@ public:
         auto & step = *batch_step_graph_;
         step.reset();
 
-        // Each lane's prompt goes into its own cache lane through the single-sequence prefill graph.
+        // Share KV prefill across lanes (and across batches) for any common prompt prefix (e.g. voice reference).
+        const int64_t shared_prefix = common_prefix_steps(prompts);
+        const PrefixKVCache * active_prefix = nullptr;
+        if (shared_prefix >= 16) {
+            active_prefix = ensure_prefix_cache(prompts[0], shared_prefix, profile);
+        }
         std::vector<int64_t> prefilled(static_cast<size_t>(batch), 0);
         std::vector<std::vector<float>> slow_logits(lanes);
         std::vector<float> slow_hidden(static_cast<size_t>(batch * config.text.dim), 0.0F);
         for (size_t lane = 0; lane < lanes; ++lane) {
+            const int64_t p_steps = active_prefix != nullptr ? active_prefix->steps : 0;
+            const int64_t suffix_steps = prompts[lane].steps - p_steps;
             auto timing_start = Clock::now();
-            const auto embeddings = build_slow_embeddings(config, weights, prompts[lane].matrix.data(), prompts[lane].steps);
+            const auto embeddings = build_slow_embeddings_slice(
+                config, weights, prompts[lane].matrix.data(), prompts[lane].steps, p_steps, suffix_steps);
             profile.slow_embedding_ms += engine::debug::elapsed_ms(timing_start, Clock::now());
             timing_start = Clock::now();
-            PrefillGraph prefill(runtime_, prompts[lane].steps, step.prefill_target_cache(static_cast<int64_t>(lane)));
+            PrefillGraph prefill(
+                runtime_, suffix_steps, step.prefill_target_cache(static_cast<int64_t>(lane)), active_prefix);
             profile.graph_build_prefill_ms += engine::debug::elapsed_ms(timing_start, Clock::now());
             auto out = prefill.run(embeddings, profile);
             slow_logits[lane] = std::move(out.forward.logits);
@@ -1236,12 +1277,66 @@ public:
     }
 
 private:
+    struct PrefixKVCache {
+        int64_t steps = 0;
+        int64_t codebook_rows = 0;
+        std::vector<int32_t> tokens;
+        std::unique_ptr<ggml_context, GgmlContextDeleter> ctx;
+        ggml_backend_buffer_ptr buffer;
+        std::vector<core::TensorValue> keys;
+        std::vector<core::TensorValue> values;
+    };
+
+    static std::vector<int32_t> extract_prefix_tokens(const FishAudioPrompt & prompt, int64_t prefix_steps) {
+        std::vector<int32_t> out(static_cast<size_t>(prompt.codebook_rows * prefix_steps));
+        for (int64_t r = 0; r < prompt.codebook_rows; ++r) {
+            std::copy_n(
+                prompt.matrix.data() + r * prompt.steps,
+                prefix_steps,
+                out.data() + r * prefix_steps);
+        }
+        return out;
+    }
+
+    static int64_t common_prefix_steps(const std::vector<FishAudioPrompt> & prompts) {
+        if (prompts.size() < 2) {
+            return 0;
+        }
+        const int64_t rows = prompts[0].codebook_rows;
+        int64_t limit = prompts[0].steps;
+        for (size_t i = 1; i < prompts.size(); ++i) {
+            if (prompts[i].codebook_rows != rows) {
+                return 0;
+            }
+            limit = std::min(limit, prompts[i].steps);
+        }
+        limit = std::max<int64_t>(0, limit - 1);
+        int64_t p = 0;
+        for (; p < limit; ++p) {
+            bool same = true;
+            for (int64_t r = 0; r < rows && same; ++r) {
+                const int32_t v0 = prompts[0].matrix[static_cast<size_t>(r * prompts[0].steps + p)];
+                for (size_t i = 1; i < prompts.size(); ++i) {
+                    if (prompts[i].matrix[static_cast<size_t>(r * prompts[i].steps + p)] != v0) {
+                        same = false;
+                        break;
+                    }
+                }
+            }
+            if (!same) {
+                break;
+            }
+        }
+        return p;
+    }
+
     class PrefillGraph {
     public:
         PrefillGraph(
             std::shared_ptr<const FishDualARWeightsRuntime> runtime,
             int64_t steps,
-            FishPrefillCacheTarget target_cache)
+            FishPrefillCacheTarget target_cache,
+            const PrefixKVCache * prefix_cache = nullptr)
             : runtime_(std::move(runtime)),
               steps_(steps),
               target_cache_(std::move(target_cache)) {
@@ -1251,6 +1346,7 @@ private:
                 target_cache_.values.size() != runtime_->weights().slow_layers.size()) {
                 throw std::runtime_error("Fish Audio prefill target cache layer count mismatch");
             }
+            const int64_t prefix_steps = (prefix_cache != nullptr) ? prefix_cache->steps : 0;
             ggml_init_params params{runtime_->graph_arena_bytes(), nullptr, true};
             ctx_.reset(ggml_init(params));
             if (ctx_ == nullptr) {
@@ -1274,17 +1370,46 @@ private:
                 positions_value,
                 bind_slow_weights(*constants_, runtime_->weights(), config),
                 make_slow_decoder_config(config, runtime_->backend_type()),
-                assets.config.norm_fastlayer_input);
+                assets.config.norm_fastlayer_input,
+                prefix_steps > 0 ? &prefix_cache->keys : nullptr,
+                prefix_steps > 0 ? &prefix_cache->values : nullptr,
+                prefix_steps);
             graph_ = ggml_new_graph_custom(ctx_.get(), 65536, false);
             for (size_t layer_index = 0; layer_index < decoder.state.layers.size(); ++layer_index) {
                 const auto & layer = decoder.state.layers[layer_index];
                 if (!layer.key.has_value() || !layer.value.has_value()) {
                     throw std::runtime_error("Fish Audio prefill decoder did not produce K/V state");
                 }
+                if (prefix_steps > 0) {
+                    auto key_prefix_dest = runtime::view_transformer_kv_cache_steps(
+                        ctx,
+                        target_cache_.keys[layer_index],
+                        0,
+                        prefix_steps,
+                        config.n_local_heads,
+                        config.head_dim,
+                        "Fish Audio prefill prefix key cache",
+                        target_cache_.keys[layer_index].type,
+                        target_cache_.lane);
+                    auto value_prefix_dest = runtime::view_transformer_kv_cache_steps(
+                        ctx,
+                        target_cache_.values[layer_index],
+                        0,
+                        prefix_steps,
+                        config.n_local_heads,
+                        config.head_dim,
+                        "Fish Audio prefill prefix value cache",
+                        target_cache_.values[layer_index].type,
+                        target_cache_.lane);
+                    ggml_build_forward_expand(
+                        graph_, ggml_cpy(ctx_.get(), prefix_cache->keys[layer_index].tensor, key_prefix_dest.tensor));
+                    ggml_build_forward_expand(
+                        graph_, ggml_cpy(ctx_.get(), prefix_cache->values[layer_index].tensor, value_prefix_dest.tensor));
+                }
                 auto key_dest = runtime::view_transformer_kv_cache_steps(
                     ctx,
                     target_cache_.keys[layer_index],
-                    0,
+                    prefix_steps,
                     steps_,
                     config.n_local_heads,
                     config.head_dim,
@@ -1294,7 +1419,7 @@ private:
                 auto value_dest = runtime::view_transformer_kv_cache_steps(
                     ctx,
                     target_cache_.values[layer_index],
-                    0,
+                    prefix_steps,
                     steps_,
                     config.n_local_heads,
                     config.head_dim,
@@ -1318,7 +1443,7 @@ private:
                 !ggml_gallocr_alloc_graph(gallocr_, graph_)) {
                 throw std::runtime_error("failed to allocate Fish Audio AR prefill graph");
             }
-            auto positions = modules::decoder_position_ids(steps_);
+            auto positions = modules::decoder_position_ids(steps_, prefix_steps);
             ggml_backend_tensor_set(positions_, positions.data(), 0, positions.size() * sizeof(int32_t));
         }
 
@@ -2504,6 +2629,61 @@ private:
     }
 #endif
 
+    const PrefixKVCache * ensure_prefix_cache(
+        const FishAudioPrompt & prompt,
+        int64_t prefix_steps,
+        FishARProfile & profile) {
+        auto tokens = extract_prefix_tokens(prompt, prefix_steps);
+        if (prefix_cache_ &&
+            prefix_cache_->steps == prefix_steps &&
+            prefix_cache_->codebook_rows == prompt.codebook_rows &&
+            prefix_cache_->tokens == tokens) {
+            return prefix_cache_.get();
+        }
+        prefix_cache_.reset();
+        const auto & config = runtime_->assets().config;
+        const auto & text_cfg = config.text;
+        auto cache = std::make_unique<PrefixKVCache>();
+        cache->steps = prefix_steps;
+        cache->codebook_rows = prompt.codebook_rows;
+        cache->tokens = std::move(tokens);
+        ggml_init_params state_params{8ull * 1024ull * 1024ull, nullptr, true};
+        cache->ctx.reset(ggml_init(state_params));
+        if (cache->ctx == nullptr) {
+            throw std::runtime_error("failed to initialize Fish Audio prefix KV cache context");
+        }
+        const ggml_type cache_type = fish_kv_cache_type(runtime_->backend_type());
+        const auto shape = core::TensorShape::from_dims({1, prefix_steps, text_cfg.n_local_heads, text_cfg.head_dim});
+        const size_t num_layers = runtime_->weights().slow_layers.size();
+        cache->keys.reserve(num_layers);
+        cache->values.reserve(num_layers);
+        for (size_t layer = 0; layer < num_layers; ++layer) {
+            cache->keys.push_back(core::wrap_tensor(
+                ggml_new_tensor_4d(cache->ctx.get(), cache_type, text_cfg.head_dim, text_cfg.n_local_heads, prefix_steps, 1),
+                shape,
+                cache_type));
+            cache->values.push_back(core::wrap_tensor(
+                ggml_new_tensor_4d(cache->ctx.get(), cache_type, text_cfg.head_dim, text_cfg.n_local_heads, prefix_steps, 1),
+                shape,
+                cache_type));
+        }
+        cache->buffer.reset(ggml_backend_alloc_ctx_tensors(cache->ctx.get(), runtime_->backend()));
+        if (cache->buffer == nullptr) {
+            throw std::runtime_error("failed to allocate Fish Audio prefix KV cache tensors");
+        }
+        auto timing_start = Clock::now();
+        const auto embeddings = build_slow_embeddings_slice(
+            config, runtime_->weights(), prompt.matrix.data(), prompt.steps, 0, prefix_steps);
+        profile.slow_embedding_ms += engine::debug::elapsed_ms(timing_start, Clock::now());
+        timing_start = Clock::now();
+        FishPrefillCacheTarget target{cache->keys, cache->values, 0};
+        PrefillGraph prefill(runtime_, prefix_steps, std::move(target));
+        profile.graph_build_prefill_ms += engine::debug::elapsed_ms(timing_start, Clock::now());
+        (void) prefill.run(embeddings, profile);
+        prefix_cache_ = std::move(cache);
+        return prefix_cache_.get();
+    }
+
     void ensure_prefill_graph(int64_t steps, FishARProfile & profile) {
         if (!prefill_graph_ || prefill_graph_->steps() != steps) {
             const auto build_start = Clock::now();
@@ -2581,26 +2761,87 @@ private:
         bool apply_ras,
         FishARProfile & profile) {
         const auto & config = runtime_->assets().config;
+        const int32_t eos_id = im_end_id();
         auto timing_start = Clock::now();
-        const auto biased = apply_semantic_bias(config, im_end_id(), slow_logits);
+        const int64_t begin = std::max<int64_t>(0, config.semantic_start_token_id);
+        const int64_t end = std::min<int64_t>(static_cast<int64_t>(slow_logits.size()) - 1, config.semantic_end_token_id);
+        std::vector<int32_t> order;
+        order.reserve(static_cast<size_t>(std::max<int64_t>(0, end - begin + 2)));
+        float max_logit = -std::numeric_limits<float>::infinity();
+        const auto push_if_finite = [&](int64_t idx) {
+            const float logit = slow_logits[static_cast<size_t>(idx)];
+            if (std::isfinite(logit)) {
+                order.push_back(static_cast<int32_t>(idx));
+                max_logit = std::max(max_logit, logit);
+            }
+        };
+        if (eos_id >= 0 && static_cast<size_t>(eos_id) < slow_logits.size() && eos_id < begin) {
+            push_if_finite(eos_id);
+        }
+        for (int64_t i = begin; i <= end; ++i) {
+            push_if_finite(i);
+        }
+        if (eos_id >= 0 && static_cast<size_t>(eos_id) < slow_logits.size() && eos_id > end) {
+            push_if_finite(eos_id);
+        }
+        double denom = 0.0;
+        for (const int32_t index : order) {
+            denom += std::exp(slow_logits[static_cast<size_t>(index)] - max_logit);
+        }
+        if (denom <= 0.0) {
+            throw std::runtime_error("Fish Audio sampling logits produced zero probability mass");
+        }
+        const size_t candidate_count = std::min(order.size(), static_cast<size_t>(std::max(options.top_k, 1)));
+        const auto by_logit_desc = [&](int32_t lhs, int32_t rhs) {
+            return slow_logits[static_cast<size_t>(lhs)] > slow_logits[static_cast<size_t>(rhs)];
+        };
+        if (candidate_count < order.size()) {
+            std::partial_sort(order.begin(), order.begin() + static_cast<std::ptrdiff_t>(candidate_count), order.end(), by_logit_desc);
+            order.resize(candidate_count);
+        } else {
+            std::sort(order.begin(), order.end(), by_logit_desc);
+        }
         profile.sample_bias_ms += engine::debug::elapsed_ms(timing_start, Clock::now());
+
+        const auto build_dist = [&](float temperature, float top_p) -> SampleDistribution {
+            double cumulative = 0.0;
+            std::vector<SampleCandidate> kept;
+            kept.reserve(order.size());
+            for (size_t i = 0; i < order.size(); ++i) {
+                const int32_t index = order[i];
+                const float prob = static_cast<float>(std::exp(slow_logits[static_cast<size_t>(index)] - max_logit) / denom);
+                cumulative += prob;
+                if (!(cumulative > static_cast<double>(top_p) && i != 0)) {
+                    kept.push_back({index, 0.0F});
+                }
+            }
+            float filtered_max = -std::numeric_limits<float>::infinity();
+            const float temperature_scale = std::max(temperature, 1.0e-5F);
+            for (const auto & candidate : kept) {
+                filtered_max = std::max(filtered_max, slow_logits[static_cast<size_t>(candidate.index)] / temperature_scale);
+            }
+            double filtered_denom = 0.0;
+            for (auto & candidate : kept) {
+                candidate.probability =
+                    std::exp(slow_logits[static_cast<size_t>(candidate.index)] / temperature_scale - filtered_max);
+                filtered_denom += candidate.probability;
+            }
+            if (filtered_denom <= 0.0) {
+                throw std::runtime_error("Fish Audio sampling filter produced zero probability mass");
+            }
+            for (auto & candidate : kept) {
+                candidate.probability = static_cast<float>(static_cast<double>(candidate.probability) / filtered_denom);
+            }
+            return {slow_logits.size(), std::move(kept)};
+        };
+
         timing_start = Clock::now();
-        int32_t main_token = sample_from_logits(
-            biased,
-            options.temperature,
-            options.top_p,
-            options.top_k,
-            sample,
-            sampling_policy_);
+        int32_t main_token = sample_from_distribution(
+            build_dist(options.temperature, options.top_p), sample, sampling_policy_);
         profile.sample_main_ms += engine::debug::elapsed_ms(timing_start, Clock::now());
         timing_start = Clock::now();
-        const int32_t high_token = sample_from_logits(
-            biased,
-            kRasHighTemperature,
-            kRasHighTopP,
-            options.top_k,
-            sample,
-            sampling_policy_);
+        const int32_t high_token = sample_from_distribution(
+            build_dist(kRasHighTemperature, kRasHighTopP), sample, sampling_policy_);
         profile.sample_high_ms += engine::debug::elapsed_ms(timing_start, Clock::now());
         if (apply_ras && is_semantic_token(config, main_token) &&
             std::find(sample.previous_main.begin(), sample.previous_main.end(), main_token) != sample.previous_main.end()) {
@@ -2709,6 +2950,7 @@ private:
     std::shared_ptr<const FishDualARWeightsRuntime> runtime_;
     sampling::TorchCudaSamplingPolicy sampling_policy_;
     std::unique_ptr<PrefillGraph> prefill_graph_;
+    std::unique_ptr<PrefixKVCache> prefix_cache_;
     std::unique_ptr<StepGraph> step_graph_;
     std::unique_ptr<FastGraph> fast_graph_;
 #ifdef ENGINE_HAS_HIP_FISH_FAST_SAMPLER
