@@ -1079,10 +1079,15 @@ public:
         const auto & weights = runtime_->weights();
         const size_t lanes = prompts.size();
         if (lanes < 2 || lanes > static_cast<size_t>(FishAudioDualARRuntime::kMaxBatch) || options.size() != lanes) {
-            throw std::runtime_error("Fish Audio batched generation takes 2 to 4 prompts, one options entry each");
+            throw std::runtime_error(
+                "Fish Audio batched generation takes 2 to " + std::to_string(FishAudioDualARRuntime::kMaxBatch) +
+                " prompts, one options entry each");
         }
         FishARProfile profile;
-        const int64_t batch = lanes <= 2 ? 2 : FishAudioDualARRuntime::kMaxBatch;
+        int64_t batch = 2;
+        while (batch < static_cast<int64_t>(lanes) && batch < FishAudioDualARRuntime::kMaxBatch) {
+            batch *= 2;
+        }
         std::vector<int64_t> max_new_tokens(lanes, 0);
         int64_t capacity = 0;
         for (size_t lane = 0; lane < lanes; ++lane) {

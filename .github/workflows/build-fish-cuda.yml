@@ -1,0 +1,47 @@
+name: Build Fish Audio CUDA (RTX 4070 sm_89)
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - fish-batch-32
+
+jobs:
+  build-windows-cuda-fish:
+    name: Windows x64 CUDA 13.3 (Fish Audio, sm_89)
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install CUDA 13.3 build tools
+        uses: Jimver/cuda-toolkit@v0.2.36
+        with:
+          cuda: '13.3.0'
+          method: 'local'
+
+      - name: Configure and build audiocpp_server (fish_audio, sm_89)
+        shell: cmd
+        run: |
+          call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvarsall.bat" x64 >nul
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release ^
+            -DENGINE_ENABLE_CUDA=ON -DENGINE_ENABLE_OPENMP=OFF -DGGML_OPENMP=OFF ^
+            -DENGINE_ENABLE_CUDA_GRAPHS=ON -DENGINE_ENABLE_VULKAN=OFF -DENGINE_ENABLE_METAL=OFF ^
+            -DENGINE_ENABLE_LLAMAFILE=ON -DENGINE_ENABLE_NATIVE_CPU=ON -DENGINE_BUILD_TESTS=OFF ^
+            -DENGINE_ENABLE_CPU_ALL_VARIANTS=ON ^
+            -DAUDIOCPP_MODEL_SET=custom -DAUDIOCPP_MODELS=fish_audio ^
+            "-DCMAKE_CUDA_ARCHITECTURES=89" ^
+            -DAUDIOCPP_VERSION=fish-batch32 ^
+            -DAUDIOCPP_DEPLOYMENT_BUILD=ON -DCUDAToolkit_ROOT="%CUDA_PATH%"
+          cmake --build build --config Release -j %NUMBER_OF_PROCESSORS% --target audiocpp_server
+
+      - name: Stage bundle
+        shell: pwsh
+        working-directory: build/bin
+        run: |
+          Copy-Item -Recurse ..\..\model_specs .\model_specs -ErrorAction SilentlyContinue
+          Get-ChildItem | Select-Object Name, Length | Format-Table -AutoSize
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: fish-batch32-windows-cuda13-sm89
+          path: build/bin/*
