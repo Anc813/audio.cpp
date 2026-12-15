@@ -5,6 +5,7 @@ on:
   push:
     branches:
       - fish-batch-32
+      - fish-kv-q8
 
 jobs:
   build-windows-cuda-fish:

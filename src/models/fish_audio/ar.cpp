@@ -1097,6 +1097,10 @@ public:
 
     int64_t max_batch() const noexcept { return max_batch_; }
 
+    void set_kv_cache_type(ggml_type type) {
+        kv_cache_type_ = (type == GGML_TYPE_Q8_0) ? GGML_TYPE_Q8_0 : GGML_TYPE_F16;
+    }
+
     // Continuous native batching: up to `max_batch_` simultaneous GPU lanes (power-of-two CUDA graph buckets).
     // Any number of prompts >= 2 can be supplied; as soon as a lane retires (im_end or max_new_tokens), it emits its
     // codes via on_done(req_idx, codes) and immediately prefills the next queued prompt into that lane (reusing the
@@ -1122,8 +1126,13 @@ public:
         const int64_t slot_limit = std::clamp<int64_t>(max_batch_, 2, FishAudioDualARRuntime::kMaxBatch);
         const int64_t target_lanes = std::min<int64_t>(static_cast<int64_t>(total), slot_limit);
         int64_t batch = 2;
-        while (batch < target_lanes && batch < slot_limit) {
-            batch *= 2;
+        if (static_cast<int64_t>(total) >= slot_limit) {
+            batch = slot_limit;
+        } else {
+            while (batch < target_lanes && batch < slot_limit) {
+                batch *= 2;
+            }
+            batch = std::min(batch, slot_limit);
         }
         const size_t num_slots = static_cast<size_t>(std::min<int64_t>(batch, static_cast<int64_t>(total)));
 
@@ -1441,10 +1450,16 @@ private:
                         "Fish Audio prefill prefix value cache",
                         target_cache_.values[layer_index].type,
                         target_cache_.lane);
+                    ggml_tensor * src_k = prefix_cache->keys[layer_index].tensor;
+                    ggml_tensor * src_v = prefix_cache->values[layer_index].tensor;
+                    if (key_prefix_dest.type == GGML_TYPE_Q8_0 && src_k->type != GGML_TYPE_F32) {
+                        src_k = ggml_cast(ctx_.get(), src_k, GGML_TYPE_F32);
+                        src_v = ggml_cast(ctx_.get(), src_v, GGML_TYPE_F32);
+                    }
                     ggml_build_forward_expand(
-                        graph_, ggml_cpy(ctx_.get(), prefix_cache->keys[layer_index].tensor, key_prefix_dest.tensor));
+                        graph_, ggml_cpy(ctx_.get(), src_k, key_prefix_dest.tensor));
                     ggml_build_forward_expand(
-                        graph_, ggml_cpy(ctx_.get(), prefix_cache->values[layer_index].tensor, value_prefix_dest.tensor));
+                        graph_, ggml_cpy(ctx_.get(), src_v, value_prefix_dest.tensor));
                 }
                 auto key_dest = runtime::view_transformer_kv_cache_steps(
                     ctx,
@@ -2149,10 +2164,15 @@ private:
             std::vector<float> hidden;  // [batch, dim]
         };
 
-        BatchStepGraph(std::shared_ptr<const FishDualARWeightsRuntime> runtime, int64_t batch, int64_t capacity)
+        BatchStepGraph(
+            std::shared_ptr<const FishDualARWeightsRuntime> runtime,
+            int64_t batch,
+            int64_t capacity,
+            ggml_type cache_type)
             : runtime_(std::move(runtime)),
               batch_(batch),
-              capacity_(capacity) {
+              capacity_(capacity),
+              cache_type_(cache_type) {
             ggml_init_params state_params{8ull * 1024ull * 1024ull, nullptr, true};
             state_ctx_.reset(ggml_init(state_params));
             if (state_ctx_ == nullptr) {
@@ -2162,7 +2182,6 @@ private:
             input_ = ggml_new_tensor_3d(state_ctx_.get(), GGML_TYPE_F32, config.dim, 1, batch_);
             positions_ = ggml_new_tensor_1d(state_ctx_.get(), GGML_TYPE_I32, batch_);
             slots_ = ggml_new_tensor_1d(state_ctx_.get(), GGML_TYPE_I32, batch_);
-            const ggml_type cache_type = fish_kv_cache_type(runtime_->backend_type());
             const auto shape = core::TensorShape::from_dims({batch_, capacity_, config.n_local_heads, config.head_dim});
             std::vector<core::TensorValue> keys;
             std::vector<core::TensorValue> values;
@@ -2185,6 +2204,7 @@ private:
             cache_options.lazy_import_scratch = true;
             cache_options.allow_bf16_storage = cache_type == GGML_TYPE_BF16;
             cache_options.allow_f16_storage = cache_type == GGML_TYPE_F16;
+            cache_options.allow_q8_0_storage = cache_type == GGML_TYPE_Q8_0;
             cache_ = runtime::TransformerBatchedKVCache(
                 capacity_, batch_, config.n_local_heads * config.head_dim, std::move(keys), std::move(values),
                 cache_options);
@@ -2206,6 +2226,7 @@ private:
 
         int64_t batch() const noexcept { return batch_; }
         int64_t capacity() const noexcept { return capacity_; }
+        ggml_type cache_type() const noexcept { return cache_type_; }
         int64_t attention_steps() const noexcept { return attention_steps_; }
         int64_t lm_row_begin() const noexcept { return lm_row_begin_; }
         int64_t lm_rows() const noexcept { return lm_rows_; }
@@ -2373,6 +2394,7 @@ private:
         std::shared_ptr<const FishDualARWeightsRuntime> runtime_;
         int64_t batch_ = 0;
         int64_t capacity_ = 0;
+        ggml_type cache_type_ = GGML_TYPE_F16;
         int64_t attention_steps_ = 0;
         int64_t lm_row_begin_ = 0;
         int64_t lm_rows_ = 0;
@@ -2593,10 +2615,15 @@ private:
             batch_fast_graph_ = std::make_unique<BatchFastGraph>(runtime_, batch);
             profile.graph_build_fast_ms += engine::debug::elapsed_ms(build_start, Clock::now());
         }
-        if (!batch_step_graph_ || batch_step_graph_->batch() != batch || batch_step_graph_->capacity() < capacity) {
+        const ggml_type desired_cache_type =
+            (kv_cache_type_ == GGML_TYPE_Q8_0 && core::uses_ggml_cuda_or_hip_backend(runtime_->backend_type()))
+                ? GGML_TYPE_Q8_0
+                : fish_kv_cache_type(runtime_->backend_type());
+        if (!batch_step_graph_ || batch_step_graph_->batch() != batch ||
+            batch_step_graph_->capacity() < capacity || batch_step_graph_->cache_type() != desired_cache_type) {
             const auto build_start = Clock::now();
             batch_step_graph_.reset();
-            batch_step_graph_ = std::make_unique<BatchStepGraph>(runtime_, batch, capacity);
+            batch_step_graph_ = std::make_unique<BatchStepGraph>(runtime_, batch, capacity, desired_cache_type);
             profile.graph_build_step_ms += engine::debug::elapsed_ms(build_start, Clock::now());
         }
         if (batch_step_graph_->attention_steps() != capacity) {
@@ -3018,6 +3045,7 @@ private:
     std::unique_ptr<BatchFastGraph> batch_fast_graph_;
 #endif
     int64_t max_batch_ = FishAudioDualARRuntime::kDefaultMaxBatch;
+    ggml_type kv_cache_type_ = GGML_TYPE_F16;
 };
 
 FishAudioDualARRuntime::FishAudioDualARRuntime(
@@ -3054,6 +3082,10 @@ void FishAudioDualARRuntime::set_max_batch(int64_t max_batch) {
 
 int64_t FishAudioDualARRuntime::max_batch() const noexcept {
     return impl_->max_batch();
+}
+
+void FishAudioDualARRuntime::set_kv_cache_type(ggml_type type) {
+    impl_->set_kv_cache_type(type);
 }
 
 bool FishAudioDualARRuntime::supports_batch(const FishAudioGenerationOptions & options) const {

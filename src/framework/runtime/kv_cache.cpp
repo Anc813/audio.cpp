@@ -21,9 +21,12 @@ void validate_cache_tensor(const core::TensorValue & tensor, const TransformerKV
     if (options.allow_bf16_storage && tensor.type == GGML_TYPE_BF16) {
         return;
     }
+    if (options.allow_q8_0_storage && tensor.type == GGML_TYPE_Q8_0) {
+        return;
+    }
     throw std::runtime_error(
-        options.allow_f16_storage || options.allow_bf16_storage
-            ? "TransformerKVCache supports only f32/f16/bf16 cache tensors when enabled"
+        options.allow_f16_storage || options.allow_bf16_storage || options.allow_q8_0_storage
+            ? "TransformerKVCache supports only f32/f16/bf16/q8_0 cache tensors when enabled"
             : "TransformerKVCache requires f32 cache tensors");
 }
 

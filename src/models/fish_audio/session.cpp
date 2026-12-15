@@ -424,6 +424,15 @@ FishAudioSession::FishAudioSession(
         std::move(codec));
     generator_->set_max_batch(runtime::parse_i64_option(options.options, {"fish_audio.max_batch"})
                                   .value_or(FishAudioDualARRuntime::kDefaultMaxBatch));
+    if (const auto value = runtime::find_option(options.options, {"fish_audio.kv_cache_type"})) {
+        if (*value == "q8_0" || *value == "Q8_0") {
+            generator_->set_kv_cache_type(GGML_TYPE_Q8_0);
+        } else if (*value == "f16" || *value == "F16") {
+            generator_->set_kv_cache_type(GGML_TYPE_F16);
+        } else {
+            throw std::runtime_error("Unsupported fish_audio.kv_cache_type (expected f16 or q8_0): " + *value);
+        }
+    }
     generator_->set_codec_window_frames(runtime::parse_i64_option(options.options, {"fish_audio.codec_window_frames"})
                                             .value_or(FishAudioGenerator::kDefaultCodecWindowFrames));
     if (const auto value = runtime::find_option(options.options, {"fish_audio.codec_overlap"})) {
