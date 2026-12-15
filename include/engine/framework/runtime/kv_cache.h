@@ -158,6 +158,7 @@ public:
 
     void advance_after_direct_append(int64_t steps);
     void advance_after_direct_append(const std::vector<int64_t> & steps_by_batch);
+    void set_lane_length(int64_t lane, int64_t steps);
 
     int64_t batch_size() const noexcept;
     int64_t valid_steps() const noexcept;

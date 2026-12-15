@@ -16,6 +16,7 @@ class FishAudioDualARRuntime {
 public:
     // Largest native batch; batches run at power-of-two lane counts up to kMaxBatch.
     static constexpr int64_t kMaxBatch = 32;
+    static constexpr int64_t kDefaultMaxBatch = 16;
 
     FishAudioDualARRuntime(
         std::shared_ptr<const FishAudioAssets> assets,
@@ -34,6 +35,8 @@ public:
 
     // Whether generate_batch() can run requests with these options: CUDA or HIP with the device fast-AR sampler,
     // and a top_k it supports.
+    void set_max_batch(int64_t max_batch);
+    int64_t max_batch() const noexcept;
     bool supports_batch(const FishAudioGenerationOptions & options) const;
     // 2 to kMaxBatch prompts generated together, one KV lane each. on_done(index, codes) is called as each one ends
     // (im_end or its max_new_tokens), so shorter prompts are reported first; the result holds every prompt's codes.

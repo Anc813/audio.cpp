@@ -501,6 +501,16 @@ void TransformerBatchedKVCache::advance_after_direct_append(const std::vector<in
     current_end_ = *std::max_element(current_end_by_batch_.begin(), current_end_by_batch_.end());
 }
 
+void TransformerBatchedKVCache::set_lane_length(int64_t lane, int64_t steps) {
+    if (lane < 0 || lane >= batch_size_ || steps < 0 || steps > cache_steps_) {
+        throw std::runtime_error("TransformerBatchedKVCache set_lane_length out of range");
+    }
+    valid_steps_by_batch_[static_cast<size_t>(lane)] = steps;
+    current_end_by_batch_[static_cast<size_t>(lane)] = steps;
+    valid_steps_ = *std::max_element(valid_steps_by_batch_.begin(), valid_steps_by_batch_.end());
+    current_end_ = *std::max_element(current_end_by_batch_.begin(), current_end_by_batch_.end());
+}
+
 const core::TensorValue & TransformerBatchedKVCache::key_tensor(size_t layer) const {
     return layers_.at(layer).key_tensor;
 }

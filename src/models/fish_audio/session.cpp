@@ -422,6 +422,8 @@ FishAudioSession::FishAudioSession(
         assets_,
         std::move(ar),
         std::move(codec));
+    generator_->set_max_batch(runtime::parse_i64_option(options.options, {"fish_audio.max_batch"})
+                                  .value_or(FishAudioDualARRuntime::kDefaultMaxBatch));
     generator_->set_codec_window_frames(runtime::parse_i64_option(options.options, {"fish_audio.codec_window_frames"})
                                             .value_or(FishAudioGenerator::kDefaultCodecWindowFrames));
     if (const auto value = runtime::find_option(options.options, {"fish_audio.codec_overlap"})) {
@@ -654,9 +656,10 @@ void FishAudioSession::run_batch(const std::vector<runtime::TaskRequest> & reque
     std::stable_sort(batched.begin(), batched.end(), [](const Pending & lhs, const Pending & rhs) {
         return lhs.text_bytes > rhs.text_bytes;
     });
-    const auto max_batch = static_cast<size_t>(FishAudioDualARRuntime::kMaxBatch);
-    for (size_t begin = 0; begin < batched.size(); begin += max_batch) {
-        const size_t end = std::min(batched.size(), begin + max_batch);
+    // Pass the full queue into continuous batching (up to 256 per wave so memory stays bounded).
+    constexpr size_t kMaxContinuousWave = 256;
+    for (size_t begin = 0; begin < batched.size(); begin += kMaxContinuousWave) {
+        const size_t end = std::min(batched.size(), begin + kMaxContinuousWave);
         size_t rounds = 0;
         for (size_t member = begin; member < end; ++member) {
             rounds = std::max(rounds, batched[member].chunks.size());
