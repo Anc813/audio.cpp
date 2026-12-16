@@ -4,8 +4,14 @@
 #include "engine/framework/runtime/session.h"
 
 #include <chrono>
+#include <condition_variable>
+#include <deque>
+#include <exception>
+#include <mutex>
 #include <stdexcept>
+#include <thread>
 #include <utility>
+#include <vector>
 
 namespace engine::models::fish_audio {
 namespace {
@@ -139,6 +145,11 @@ void FishAudioGenerator::generate_batch(
         "fish_audio.prompt_build_ms",
         engine::debug::elapsed_ms(prompt_start, Clock::now()));
 
+    if (codec_overlap_) {
+        generate_batch_overlapped(prompts, options, mem_saver, on_result);
+        return;
+    }
+
     // Each sequence is decoded as it ends, between batched steps, like the offline path of generate() without the
     // overlapped decode: the whole generation in one graph, or in windows when a window is set.
     const bool windowed = codec_window_frames_ > 0;
@@ -161,6 +172,122 @@ void FishAudioGenerator::generate_batch(
         "fish_audio.ar_generate_ms",
         engine::debug::elapsed_ms(ar_start, Clock::now()) - callback_ms);
     engine::debug::timing_log_scalar("fish_audio.codec_decode_ms", decode_ms);
+    if (mem_saver) {
+        ar_->release_runtime_graphs();
+    }
+}
+
+// generate_batch() with codec_overlap: a sequence's codes go to a worker thread as soon as the sequence ends, and
+// the batched AR steps go on while the worker decodes them. The codec runtime has its own execution context
+// (backend and stream), the same split the single-sequence overlapped decode relies on, and only the worker uses
+// it until the batch ends. Decoded results are handed to on_result on this thread: at the next sequence end and
+// after the AR loop, so the caller's callback never runs on the worker.
+void FishAudioGenerator::generate_batch_overlapped(
+    const std::vector<FishAudioPrompt> & prompts,
+    const std::vector<FishAudioGenerationOptions> & options,
+    bool mem_saver,
+    const std::function<void(size_t, FishAudioGenerationResult)> & on_result) {
+    struct Shared {
+        std::mutex mutex;
+        std::condition_variable wake;
+        std::deque<std::pair<size_t, engine::codecs::FishDacCodes>> todo;
+        std::vector<std::pair<size_t, FishAudioGenerationResult>> ready;
+        bool done = false;
+        bool cancelled = false;
+        std::exception_ptr error;
+        double decode_ms = 0.0;
+    } shared;
+
+    const bool windowed = codec_window_frames_ > 0;
+    const int64_t window = codec_window_frames_;
+    std::thread worker([&shared, this, windowed, window, mem_saver] {
+        for (;;) {
+            std::pair<size_t, engine::codecs::FishDacCodes> job;
+            {
+                std::unique_lock<std::mutex> lock(shared.mutex);
+                shared.wake.wait(lock, [&] { return shared.cancelled || shared.done || !shared.todo.empty(); });
+                if (shared.cancelled || shared.error || shared.todo.empty()) {
+                    return;  // cancelled, failed, or done and drained
+                }
+                job = std::move(shared.todo.front());
+                shared.todo.pop_front();
+            }
+            try {
+                const auto decode_start = Clock::now();
+                FishAudioGenerationResult result;
+                result.codes = std::move(job.second);
+                result.audio = windowed ? codec_->decode_codes_windowed(result.codes, window)
+                                        : codec_->decode_codes(result.codes);
+                // The whole-generation graph grows with the frame count; release it before the next sequence.
+                if (!windowed || mem_saver) codec_->release_runtime_graphs();
+                const double ms = engine::debug::elapsed_ms(decode_start, Clock::now());
+                std::lock_guard<std::mutex> lock(shared.mutex);
+                shared.ready.emplace_back(job.first, std::move(result));
+                shared.decode_ms += ms;
+            } catch (...) {
+                std::lock_guard<std::mutex> lock(shared.mutex);
+                shared.error = std::current_exception();
+                shared.todo.clear();
+                return;
+            }
+        }
+    });
+    // Stops and joins the worker on every exit, an exception from the AR loop included.
+    struct JoinWorker {
+        Shared & shared;
+        std::thread & worker;
+        ~JoinWorker() {
+            {
+                std::lock_guard<std::mutex> lock(shared.mutex);
+                shared.cancelled = true;
+            }
+            shared.wake.notify_all();
+            if (worker.joinable()) worker.join();
+        }
+    } join_worker{shared, worker};
+
+    double deliver_ms = 0.0;
+    const auto deliver = [&] {
+        std::vector<std::pair<size_t, FishAudioGenerationResult>> ready;
+        {
+            std::lock_guard<std::mutex> lock(shared.mutex);
+            if (shared.error) std::rethrow_exception(shared.error);
+            ready.swap(shared.ready);
+        }
+        const auto start = Clock::now();
+        for (auto & item : ready) {
+            on_result(item.first, std::move(item.second));
+        }
+        deliver_ms += engine::debug::elapsed_ms(start, Clock::now());
+    };
+
+    const auto ar_start = Clock::now();
+    ar_->generate_batch(prompts, options, [&](size_t index, const engine::codecs::FishDacCodes & codes) {
+        {
+            std::lock_guard<std::mutex> lock(shared.mutex);
+            if (shared.error) std::rethrow_exception(shared.error);
+            shared.todo.emplace_back(index, codes);
+        }
+        shared.wake.notify_one();
+        deliver();
+    });
+    const double ar_ms = engine::debug::elapsed_ms(ar_start, Clock::now()) - deliver_ms;
+
+    // The AR loop is done: let the worker drain the queue, then hand over what is left.
+    const auto wait_start = Clock::now();
+    {
+        std::lock_guard<std::mutex> lock(shared.mutex);
+        shared.done = true;
+    }
+    shared.wake.notify_all();
+    worker.join();
+    const double wait_ms = engine::debug::elapsed_ms(wait_start, Clock::now());
+    deliver();
+
+    engine::debug::timing_log_scalar("fish_audio.ar_generate_ms", ar_ms);
+    // Worker time, mostly hidden behind the AR steps; codec_wait_ms is what was left after the AR loop.
+    engine::debug::timing_log_scalar("fish_audio.codec_decode_ms", shared.decode_ms);
+    engine::debug::timing_log_scalar("fish_audio.codec_wait_ms", wait_ms);
     if (mem_saver) {
         ar_->release_runtime_graphs();
     }
