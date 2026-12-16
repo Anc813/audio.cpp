@@ -1181,6 +1181,9 @@ public:
         if (prefill_allocator == nullptr) {
             throw std::runtime_error("failed to create Fish Audio AR batch prefill allocator");
         }
+        // And one constant cache: the slow norms are uploaded by the first prefill and reused by the rest.
+        core::ConstantTensorCache prefill_constants(
+            runtime_->backend(), runtime_->threads(), "fish_audio.ar.batch_prefill.constants", 256ull * 1024ull * 1024ull);
 
         std::vector<BatchLane> state(num_slots);
         std::vector<size_t> slot_req(num_slots, 0);
@@ -1245,7 +1248,8 @@ public:
                         suffix_steps,
                         step.prefill_target_cache(static_cast<int64_t>(lane)),
                         active_prefix,
-                        prefill_allocator.get());
+                        prefill_allocator.get(),
+                        &prefill_constants);
                     profile.graph_build_prefill_ms += engine::debug::elapsed_ms(timing_start, Clock::now());
                     auto out = prefill.run(embeddings, profile);
                     step.set_lane_prefilled(static_cast<int64_t>(lane), prompt.steps);
@@ -1405,7 +1409,8 @@ private:
             int64_t steps,
             FishPrefillCacheTarget target_cache,
             const PrefixKVCache * prefix_cache = nullptr,
-            ggml_gallocr_t shared_allocator = nullptr)
+            ggml_gallocr_t shared_allocator = nullptr,
+            core::ConstantTensorCache * shared_constants = nullptr)
             : runtime_(std::move(runtime)),
               steps_(steps),
               target_cache_(std::move(target_cache)),
@@ -1427,12 +1432,21 @@ private:
             input_ = input.tensor;
             positions_ = ggml_new_tensor_1d(ctx_.get(), GGML_TYPE_I32, steps_);
             auto positions_value = core::wrap_tensor(positions_, core::TensorShape::from_dims({steps_}), GGML_TYPE_I32);
-            constants_ = std::make_unique<core::ConstantTensorCache>(
-                runtime_->backend(),
-                runtime_->threads(),
-                "fish_audio.ar.prefill.constants",
-                256ull * 1024ull * 1024ull);
-            constants_->begin_graph();
+            // The slow layers' norms live on the host, so binding them puts ~145 constants in the cache. A shared
+            // cache uploads them once (its tensor sequence is the same for every prefill once the mask is not in
+            // it); an own cache uploads them on every prefill, one synchronizing copy each, and frees the buffer.
+            if (shared_constants == nullptr) {
+                constants_ = std::make_unique<core::ConstantTensorCache>(
+                    runtime_->backend(),
+                    runtime_->threads(),
+                    "fish_audio.ar.prefill.constants",
+                    256ull * 1024ull * 1024ull);
+            }
+            core::ConstantTensorCache & constants = shared_constants != nullptr ? *shared_constants : *constants_;
+            if (shared_constants != nullptr && shared_allocator_ == nullptr) {
+                throw std::runtime_error("Fish Audio prefill shared constants need the shared allocator");
+            }
+            constants.begin_graph();
             // With a shared allocator the causal mask is a graph input in the allocator's buffer, set after the
             // allocation, instead of a constant with a device buffer of its own: a prefill then allocates and frees
             // nothing on the device. cudaFree waits for the whole device, the codec worker's decode included.
@@ -1447,10 +1461,10 @@ private:
             }
             auto decoder = build_fish_causal_decoder(
                 ctx,
-                *constants_,
+                constants,
                 input,
                 positions_value,
-                bind_slow_weights(*constants_, runtime_->weights(), config),
+                bind_slow_weights(constants, runtime_->weights(), config),
                 make_slow_decoder_config(config, runtime_->backend_type()),
                 assets.config.norm_fastlayer_input,
                 prefix_steps > 0 ? &prefix_cache->keys : nullptr,
@@ -1524,8 +1538,8 @@ private:
             ggml_set_output(logits_);
             ggml_build_forward_expand(graph_, logits_);
             ggml_build_forward_expand(graph_, hidden_);
-            constants_->finish_graph();
-            constants_->ensure_uploaded();
+            constants.finish_graph();
+            constants.ensure_uploaded();
             // The shared allocator keeps its buffer from one prefill to the next and grows it only for a larger graph.
             ggml_gallocr_t allocator = shared_allocator_;
             if (allocator == nullptr) {
