@@ -717,8 +717,10 @@ FishCausalDecoderOutputs build_fish_causal_decoder(
     bool norm_fastlayer_input,
     const std::vector<core::TensorValue> * prefix_keys = nullptr,
     const std::vector<core::TensorValue> * prefix_values = nullptr,
-    int64_t prefix_steps = 0) {
-    auto mask = make_fish_causal_mask(ctx, constants, input.shape.dims[1], prefix_steps);
+    int64_t prefix_steps = 0,
+    const core::TensorValue * mask_override = nullptr) {
+    auto mask = mask_override != nullptr ? *mask_override
+                                         : make_fish_causal_mask(ctx, constants, input.shape.dims[1], prefix_steps);
     auto x = input;
     modules::DecoderStackState state;
     state.layers.reserve(weights.stack.layers.size());
@@ -1173,6 +1175,13 @@ public:
             active_prefix = ensure_prefix_cache(prompts[0], shared_prefix, profile);
         }
 
+        // One allocator for every lane prefill of this batch: its buffer is reused, so a refill does not
+        // cudaMalloc/cudaFree (which would wait for the codec worker's decode, see generate_batch_overlapped).
+        ggml_gallocr_ptr prefill_allocator(ggml_gallocr_new(ggml_backend_get_default_buffer_type(runtime_->backend())));
+        if (prefill_allocator == nullptr) {
+            throw std::runtime_error("failed to create Fish Audio AR batch prefill allocator");
+        }
+
         std::vector<BatchLane> state(num_slots);
         std::vector<size_t> slot_req(num_slots, 0);
         std::vector<FishAudioGenerationOptions> slot_options(num_slots);
@@ -1232,7 +1241,11 @@ public:
                     profile.slow_embedding_ms += engine::debug::elapsed_ms(timing_start, Clock::now());
                     timing_start = Clock::now();
                     PrefillGraph prefill(
-                        runtime_, suffix_steps, step.prefill_target_cache(static_cast<int64_t>(lane)), active_prefix);
+                        runtime_,
+                        suffix_steps,
+                        step.prefill_target_cache(static_cast<int64_t>(lane)),
+                        active_prefix,
+                        prefill_allocator.get());
                     profile.graph_build_prefill_ms += engine::debug::elapsed_ms(timing_start, Clock::now());
                     auto out = prefill.run(embeddings, profile);
                     step.set_lane_prefilled(static_cast<int64_t>(lane), prompt.steps);
@@ -1391,10 +1404,12 @@ private:
             std::shared_ptr<const FishDualARWeightsRuntime> runtime,
             int64_t steps,
             FishPrefillCacheTarget target_cache,
-            const PrefixKVCache * prefix_cache = nullptr)
+            const PrefixKVCache * prefix_cache = nullptr,
+            ggml_gallocr_t shared_allocator = nullptr)
             : runtime_(std::move(runtime)),
               steps_(steps),
-              target_cache_(std::move(target_cache)) {
+              target_cache_(std::move(target_cache)),
+              shared_allocator_(shared_allocator) {
             const auto & assets = runtime_->assets();
             const auto & config = assets.config.text;
             if (target_cache_.keys.size() != runtime_->weights().slow_layers.size() ||
@@ -1418,6 +1433,18 @@ private:
                 "fish_audio.ar.prefill.constants",
                 256ull * 1024ull * 1024ull);
             constants_->begin_graph();
+            // With a shared allocator the causal mask is a graph input in the allocator's buffer, set after the
+            // allocation, instead of a constant with a device buffer of its own: a prefill then allocates and frees
+            // nothing on the device. cudaFree waits for the whole device, the codec worker's decode included.
+            std::optional<core::TensorValue> mask_value;
+            if (shared_allocator_ != nullptr) {
+                const auto mask_shape = core::TensorShape::from_dims({1, 1, steps_, prefix_steps + steps_});
+                const auto mask_dims = core::to_ggml_dims(mask_shape);
+                mask_ = ggml_new_tensor_4d(
+                    ctx_.get(), GGML_TYPE_F16, mask_dims[0], mask_dims[1], mask_dims[2], mask_dims[3]);
+                ggml_set_input(mask_);
+                mask_value = core::wrap_tensor(mask_, mask_shape, GGML_TYPE_F16);
+            }
             auto decoder = build_fish_causal_decoder(
                 ctx,
                 *constants_,
@@ -1428,7 +1455,8 @@ private:
                 assets.config.norm_fastlayer_input,
                 prefix_steps > 0 ? &prefix_cache->keys : nullptr,
                 prefix_steps > 0 ? &prefix_cache->values : nullptr,
-                prefix_steps);
+                prefix_steps,
+                mask_value.has_value() ? &*mask_value : nullptr);
             graph_ = ggml_new_graph_custom(ctx_.get(), 65536, false);
             for (size_t layer_index = 0; layer_index < decoder.state.layers.size(); ++layer_index) {
                 const auto & layer = decoder.state.layers[layer_index];
@@ -1498,14 +1526,27 @@ private:
             ggml_build_forward_expand(graph_, hidden_);
             constants_->finish_graph();
             constants_->ensure_uploaded();
-            gallocr_ = ggml_gallocr_new(ggml_backend_get_default_buffer_type(runtime_->backend()));
-            if (gallocr_ == nullptr ||
-                !ggml_gallocr_reserve(gallocr_, graph_) ||
-                !ggml_gallocr_alloc_graph(gallocr_, graph_)) {
+            // The shared allocator keeps its buffer from one prefill to the next and grows it only for a larger graph.
+            ggml_gallocr_t allocator = shared_allocator_;
+            if (allocator == nullptr) {
+                gallocr_ = ggml_gallocr_new(ggml_backend_get_default_buffer_type(runtime_->backend()));
+                allocator = gallocr_;
+            }
+            if (allocator == nullptr ||
+                !ggml_gallocr_reserve(allocator, graph_) ||
+                !ggml_gallocr_alloc_graph(allocator, graph_)) {
                 throw std::runtime_error("failed to allocate Fish Audio AR prefill graph");
             }
             auto positions = modules::decoder_position_ids(steps_, prefix_steps);
             ggml_backend_tensor_set(positions_, positions.data(), 0, positions.size() * sizeof(int32_t));
+            if (mask_ != nullptr && mask_->buffer != nullptr) {  // no buffer: the attention did not use it
+                const auto mask = prefix_steps > 0 ? modules::causal_suffix_mask_values(1, steps_, prefix_steps)
+                                                   : modules::causal_prefill_mask_values(1, steps_);
+                if (mask.size() * sizeof(ggml_fp16_t) != ggml_nbytes(mask_)) {
+                    throw std::runtime_error("Fish Audio prefill mask size mismatch");
+                }
+                ggml_backend_tensor_set(mask_, mask.data(), 0, ggml_nbytes(mask_));
+            }
         }
 
         ~PrefillGraph() {
@@ -1556,6 +1597,8 @@ private:
         ggml_gallocr_t gallocr_ = nullptr;
         std::unique_ptr<core::ConstantTensorCache> constants_;
         FishPrefillCacheTarget target_cache_;
+        ggml_gallocr_t shared_allocator_ = nullptr;  // not owned
+        ggml_tensor * mask_ = nullptr;                // set when shared_allocator_ is
     };
 
     class StepGraph {
