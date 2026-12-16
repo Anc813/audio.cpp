@@ -1153,6 +1153,12 @@ public:
             }
             capacity = std::max(capacity, prompt.steps + max_new_tokens[i]);
         }
+        // Pad the attention extent to the CUDA flash-attention KQ stride (256): ggml only picks the vector kernel
+        // (reads a Q8_0 cache directly) and the GQA-packed MMA kernel when K->ne[1] % 256 == 0. Otherwise every
+        // step falls back to MMA_F16 without GQA packing and, for a Q8_0 cache, converts all of K and V to F16
+        // in every layer. The extra rows stay masked.
+        constexpr int64_t kAttentionStepAlign = 256;
+        capacity = (capacity + kAttentionStepAlign - 1) / kAttentionStepAlign * kAttentionStepAlign;
         ensure_batch_graphs(batch, capacity, profile);
         auto & step = *batch_step_graph_;
         step.reset();
