@@ -40,6 +40,8 @@ constexpr size_t kDefaultArWeightContextBytes = 32ull * 1024ull * 1024ull;
 constexpr size_t kDefaultCodecWeightContextBytes = 32ull * 1024ull * 1024ull;
 constexpr int64_t kDefaultReferenceCacheSlots = 1;
 constexpr const char * kReferenceTextOption = "reference_text";
+// cached_voice_id prefix the server's /v1/tasks/batch gives a voice_ref file it read once for the whole batch.
+constexpr const char * kSharedVoiceRefPrefix = "voice_ref:";
 constexpr const char * kMultiReferenceCondOption = "multi_reference_cond";
 
 std::shared_ptr<const FishAudioAssets> require_assets(
@@ -326,6 +328,16 @@ std::vector<FishAudioReference> references_from_voice(
             *reference_text,
             reference_cache_id_from_voice(voice)}};
     }
+    // A batch request whose voice_ref audio went with an earlier request of the same batch: only the key its
+    // reference codes are cached under.
+    if (speaker.cached_voice_id->rfind(kSharedVoiceRefPrefix, 0) == 0) {
+        auto reference_text = runtime::find_option(options, {kReferenceTextOption});
+        if (!reference_text.has_value()) {
+            throw std::runtime_error(
+                std::string(role) + " with a shared voice_ref requires reference_text option");
+        }
+        return {FishAudioReference{std::nullopt, *reference_text, *speaker.cached_voice_id}};
+    }
     return load_saved_references(assets, *speaker.cached_voice_id);
 }
 
@@ -522,19 +534,26 @@ void FishAudioSession::prepare(const runtime::SessionPreparationRequest & reques
 }
 
 FishAudioRequest FishAudioSession::make_request(const runtime::TaskRequest & request) const {
-    FishAudioRequest out = defaults_.value_or(FishAudioRequest{});
+    auto references = references_from_voice(*assets_, request.voice, request.options, "Fish Audio request");
+    if (references.empty()) {
+        references = multi_reference_cond_from_options(request.options);
+    }
+    // The defaults' references (their audio included) are copied only when this request keeps them: a batch
+    // makes one request per phrase, and a long reference copied per phrase is seconds per batch.
+    FishAudioRequest out;
+    if (defaults_.has_value()) {
+        out.text = defaults_->text;
+        out.generation = defaults_->generation;
+        if (references.empty() && !request.text_input.has_value()) {
+            out.references = defaults_->references;
+        }
+    }
     if (request.text_input.has_value()) {
         out.text = request.text_input->text;
     }
     out.generation = generation_options_from_request(request);
-    if (auto references = references_from_voice(*assets_, request.voice, request.options, "Fish Audio request");
-        !references.empty()) {
+    if (!references.empty()) {
         out.references = std::move(references);
-    } else if (auto references = multi_reference_cond_from_options(request.options);
-               !references.empty()) {
-        out.references = std::move(references);
-    } else if (request.text_input.has_value()) {
-        out.references.clear();
     }
     if (out.text.empty()) {
         throw std::runtime_error("Fish Audio request text must not be empty");

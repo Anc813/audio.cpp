@@ -34,6 +34,7 @@
 #include <cmath>
 #include <cctype>
 #include <cstdint>
+#include <filesystem>
 #include <fstream>
 #include <functional>
 #include <iomanip>
@@ -56,6 +57,44 @@ using minitts::app::base64_decode;
 using minitts::app::base64_encode;
 
 using Clock = std::chrono::steady_clock;
+
+// A batch request's voice_ref given as a file path, as a key naming the file's current contents: same path, size
+// and write time, same reference. Empty when voice_ref is absent, not a path, or the file can't be stat'ed.
+std::string batch_voice_ref_key(const Value & request_json, const std::filesystem::path & base_dir) {
+    const auto * voice_ref = request_json.find("voice_ref");
+    if (voice_ref == nullptr || voice_ref->is_null()) {
+        return {};
+    }
+    std::string path_text;
+    if (voice_ref->is_string()) {
+        path_text = voice_ref->as_string();
+    } else if (voice_ref->is_object()) {
+        const auto * type = voice_ref->find("type");
+        const auto * path = voice_ref->find("path");
+        if (type != nullptr && type->is_string() && type->as_string() == "path" &&
+            path != nullptr && path->is_string()) {
+            path_text = path->as_string();
+        }
+    }
+    if (path_text.empty()) {
+        return {};
+    }
+    std::filesystem::path path(path_text);
+    if (path.is_relative()) {
+        path = base_dir / path;
+    }
+    std::error_code ec;
+    const auto size = std::filesystem::file_size(path, ec);
+    if (ec) {
+        return {};
+    }
+    const auto written = std::filesystem::last_write_time(path, ec);
+    if (ec) {
+        return {};
+    }
+    return "voice_ref:" + path.lexically_normal().string() + "|" + std::to_string(size) + "|" +
+        std::to_string(static_cast<long long>(written.time_since_epoch().count()));
+}
 
 void materialize_embedded_demo_voices(const std::filesystem::path & voice_dir) {
     std::filesystem::create_directories(voice_dir);
@@ -2302,19 +2341,58 @@ HttpResponse ParallelServerState::handle_generic_batch(const std::string & body_
             "invalid_request_error");
     }
 
+    // Fish Audio: the requests of a batch usually name one voice_ref file. When all of them name the same one, read
+    // it for the first request only and tag every request with a key for it (path, size, write time); the session
+    // caches the reference codes under that key, so the others need no audio. That saves, per request, a WAV read,
+    // several copies of the samples and a hash of them, which left the GPU idle between big batches.
+    const auto & entries = request_values->as_array();
+    std::string shared_voice_ref;
+    if (model.config.family == "fish_audio") {
+        for (const auto & request_json : entries) {
+            std::string key;
+            if (request_json.is_object() && request_json.find("voice_id") == nullptr &&
+                request_json.find("voice") == nullptr) {
+                key = batch_voice_ref_key(request_json, request_base_);
+            }
+            if (key.empty() || (!shared_voice_ref.empty() && key != shared_voice_ref)) {
+                shared_voice_ref.clear();
+                break;
+            }
+            shared_voice_ref = key;
+        }
+    }
+
     std::vector<engine::runtime::TaskRequest> requests;
-    requests.reserve(request_values->as_array().size());
-    for (const auto & request_json : request_values->as_array()) {
+    requests.reserve(entries.size());
+    for (size_t index = 0; index < entries.size(); ++index) {
+        const auto & request_json = entries[index];
         if (!request_json.is_object()) {
             return error_response(
                 400,
                 "task batch entries must be JSON objects",
                 "invalid_request_error");
         }
+        engine::runtime::TaskRequest built;
+        if (!shared_voice_ref.empty() && index > 0) {
+            auto fields = request_json.as_object();
+            fields.erase("voice_ref");
+            built = minitts::cli::build_request_from_json(Value::make_object(std::move(fields)), request_base_);
+        } else {
+            built = minitts::cli::build_request_from_json(request_json, request_base_);
+        }
+        if (!shared_voice_ref.empty()) {
+            if (!built.voice.has_value()) {
+                built.voice = engine::runtime::VoiceCondition{};
+            }
+            if (!built.voice->speaker.has_value()) {
+                built.voice->speaker = engine::runtime::VoiceReference{};
+            }
+            built.voice->speaker->cached_voice_id = shared_voice_ref;
+        }
         requests.push_back(apply_default_request_options(
             model.config.default_request_options,
             parallel_drop_unsupported_language_option(
-                minitts::cli::build_request_from_json(request_json, request_base_),
+                std::move(built),
                 request_json,
                 model.accepts_language)));
     }
