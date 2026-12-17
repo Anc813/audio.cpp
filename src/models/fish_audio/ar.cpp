@@ -28,6 +28,7 @@
 #include <cmath>
 #include <cstring>
 #include <limits>
+#include <map>
 #include <memory>
 #include <optional>
 #include <random>
@@ -69,6 +70,7 @@ struct FishARProfile {
     double sample_high_ms = 0.0;
     double sample_fast_ms = 0.0;
     int64_t prefill_runs = 0;
+    int64_t prefill_lanes = 0;  // prompts prefilled by group prefills (prefill_runs counts the graph runs)
     int64_t step_runs = 0;
     int64_t fast_runs = 0;
     int64_t generated_frames = 0;
@@ -718,7 +720,8 @@ FishCausalDecoderOutputs build_fish_causal_decoder(
     const std::vector<core::TensorValue> * prefix_keys = nullptr,
     const std::vector<core::TensorValue> * prefix_values = nullptr,
     int64_t prefix_steps = 0,
-    const core::TensorValue * mask_override = nullptr) {
+    const core::TensorValue * mask_override = nullptr,
+    const core::TensorValue * last_rows = nullptr) {
     auto mask = mask_override != nullptr ? *mask_override
                                          : make_fish_causal_mask(ctx, constants, input.shape.dims[1], prefix_steps);
     auto x = input;
@@ -745,9 +748,20 @@ FishCausalDecoderOutputs build_fish_causal_decoder(
                                .build(ctx, x, weights.final_norm);
     const int64_t steps = hidden_sequence.shape.dims[1];
     auto fast_hidden_source = norm_fastlayer_input ? hidden_sequence : x;
-    auto hidden = modules::SliceModule({1, steps - 1, 1}).build(ctx, fast_hidden_source);
+    // The last row, or (last_rows, I32 [n]) the given rows: a group prefill reads one row per prompt.
+    const auto pick_rows = [&](const core::TensorValue & sequence) {
+        if (last_rows == nullptr) {
+            return modules::SliceModule({1, steps - 1, 1}).build(ctx, sequence);
+        }
+        const int64_t n = last_rows->tensor->ne[0];
+        return core::wrap_tensor(
+            ggml_get_rows(ctx.ggml, sequence.tensor, last_rows->tensor),
+            core::TensorShape::from_dims({1, n, sequence.shape.dims[2]}),
+            GGML_TYPE_F32);
+    };
+    auto hidden = pick_rows(fast_hidden_source);
     auto logits = modules::LinearModule({config.stack.hidden_size, config.logits_size, false, config.lm_head_precision})
-                      .build(ctx, modules::SliceModule({1, steps - 1, 1}).build(ctx, hidden_sequence), weights.lm_head);
+                      .build(ctx, pick_rows(hidden_sequence), weights.lm_head);
     auto hidden_out = core::wrap_tensor(ggml_dup(ctx.ggml, hidden.tensor), hidden.shape, hidden.type);
     auto logits_out = core::wrap_tensor(ggml_dup(ctx.ggml, logits.tensor), logits.shape, logits.type);
     return {hidden_out, logits_out, std::move(state)};
@@ -1165,6 +1179,10 @@ public:
         shared_prefix_enabled_ = enabled;
     }
 
+    void set_group_prefill(bool enabled) {
+        group_prefill_enabled_ = enabled;
+    }
+
     // Continuous native batching: up to `max_batch_` simultaneous GPU lanes (power-of-two CUDA graph buckets).
     // Any number of prompts >= 2 can be supplied; as soon as a lane retires (im_end or max_new_tokens), it emits its
     // codes via on_done(req_idx, codes) and immediately prefills the next queued prompt into that lane (reusing the
@@ -1231,9 +1249,14 @@ public:
         // Rows of a prompt not held in its lane, and rows a lane keeps before its own.
         const int64_t lane_skip = shared_kv != nullptr ? shared_kv->prefix_steps : 0;
         const int64_t lane_lead = shared_kv != nullptr ? shared_kv->group : 0;
+        // Group prefill needs every prompt's rows after the prefix (a lane without a copy of it, or no prefix).
+        const bool group_prefill = group_prefill_enabled_ && (shared_kv != nullptr || active_prefix == nullptr);
         int64_t capacity = 0;
         for (size_t i = 0; i < total; ++i) {
             capacity = std::max(capacity, prompts[i].steps - lane_skip + lane_lead + max_new_tokens[i]);
+            if (group_prefill) {  // room for the padding rows written after the last prompt of a group
+                capacity = std::max(capacity, prompts[i].steps - lane_skip + lane_lead + GroupPrefillGraph::kRowAlign);
+            }
         }
         // Pad the attention extent to the CUDA flash-attention KQ stride (256): ggml only picks the vector kernel
         // (reads a Q8_0 cache directly) and the GQA-packed MMA kernel when K->ne[1] % 256 == 0. Otherwise every
@@ -1299,55 +1322,141 @@ public:
             }
         };
 
+        // Group prefill graphs by row count, all in prefill_allocator's buffer (one runs at a time). Declared after
+        // the allocator, so they are freed before it.
+        std::map<int64_t, std::unique_ptr<GroupPrefillGraph>> group_graphs;
+        size_t group_buffer_size = 0;
+        const int64_t cache_capacity = step.capacity();
+        const auto group_graph = [&](int64_t rows) -> GroupPrefillGraph & {
+            const auto found = group_graphs.find(rows);
+            if (found != group_graphs.end()) {
+                return *found->second;
+            }
+            const auto build_start = Clock::now();
+            auto graph = std::make_unique<GroupPrefillGraph>(
+                runtime_, rows, step.prefill_target_cache(0), active_prefix, prefill_allocator.get(), prefill_constants);
+            const size_t buffer_size = ggml_gallocr_get_buffer_size(prefill_allocator.get(), 0);
+            if (buffer_size != group_buffer_size) {
+                // The allocator grew its buffer for this graph: the graphs allocated before point into the old one.
+                group_graphs.clear();
+                group_buffer_size = buffer_size;
+            }
+            profile.graph_build_prefill_ms += engine::debug::elapsed_ms(build_start, Clock::now());
+            auto & slot = group_graphs[rows];
+            slot = std::move(graph);
+            return *slot;
+        };
+        // Rows of one group prefill (a longer prompt goes alone), and how many lanes must be free before a refill
+        // while others still run: a lane waits a few steps so that several prompts share one prefill.
+        constexpr int64_t kGroupRows = 512;
+        const size_t refill_min = group_prefill ? static_cast<size_t>(std::max<int64_t>(1, batch / 8)) : 1;
+        if (group_prefill) {
+            int64_t largest = kGroupRows;
+            for (const auto & prompt : prompts) {
+                largest = std::max(largest, prompt.steps - lane_skip);
+            }
+            // The largest graph first, so the allocator's buffer does not grow later.
+            group_graph((largest + GroupPrefillGraph::kRowAlign - 1) / GroupPrefillGraph::kRowAlign *
+                        GroupPrefillGraph::kRowAlign);
+        }
+
+        const auto start_lane = [&](size_t lane, size_t req_idx, std::vector<float> logits, const float * hidden) {
+            const auto & prompt = prompts[req_idx];
+            step.set_lane_prefilled(static_cast<int64_t>(lane), prompt.steps - lane_skip + lane_lead);
+            slow_logits[lane] = std::move(logits);
+            std::copy_n(hidden, config.text.dim,
+                        prefill_hidden.begin() + static_cast<std::ptrdiff_t>(lane * static_cast<size_t>(config.text.dim)));
+            slot_req[lane] = req_idx;
+            slot_options[lane] = options[req_idx];
+            state[lane].sample = SampleState{};
+            state[lane].sample.seed = options[req_idx].seed;
+            state[lane].sample.rng.seed(options[req_idx].seed);
+            state[lane].sample.previous_main.assign(static_cast<size_t>(kRasWindow), 0);
+            state[lane].frame.clear();
+            state[lane].generated.clear();
+            state[lane].frames = 0;
+            state[lane].active = true;
+            ++remaining;
+        };
+
+        std::vector<std::vector<float>> group_logits;
+        std::vector<float> group_hidden;
         const auto refill_idle_slots = [&]() {
             while (next_req < total) {
+                std::vector<size_t> idle;
+                for (size_t lane = 0; lane < num_slots; ++lane) {
+                    if (!state[lane].active) {
+                        idle.push_back(lane);
+                    }
+                }
+                if (idle.empty() || (remaining > 0 && idle.size() < std::min(refill_min, total - next_req))) {
+                    break;
+                }
                 std::vector<bool> just_filled(num_slots, false);
-                bool any_filled = false;
-                for (size_t lane = 0; lane < num_slots && next_req < total; ++lane) {
-                    if (state[lane].active) {
+                size_t at = 0;
+                while (at < idle.size() && next_req < total) {
+                    if (!group_prefill) {
+                        const size_t lane = idle[at++];
+                        const size_t req_idx = next_req++;
+                        const auto & prompt = prompts[req_idx];
+                        const int64_t p_steps = active_prefix != nullptr ? active_prefix->steps : 0;
+                        const int64_t suffix_steps = prompt.steps - p_steps;
+                        auto timing_start = Clock::now();
+                        const auto embeddings = build_slow_embeddings_slice(
+                            config, weights, prompt.matrix.data(), prompt.steps, p_steps, suffix_steps);
+                        profile.slow_embedding_ms += engine::debug::elapsed_ms(timing_start, Clock::now());
+                        timing_start = Clock::now();
+                        PrefillGraph prefill(
+                            runtime_,
+                            suffix_steps,
+                            step.prefill_target_cache(static_cast<int64_t>(lane)),
+                            active_prefix,
+                            prefill_allocator.get(),
+                            &prefill_constants,
+                            shared_kv != nullptr ? lane_lead : -1,
+                            shared_kv == nullptr);
+                        profile.graph_build_prefill_ms += engine::debug::elapsed_ms(timing_start, Clock::now());
+                        auto out = prefill.run(embeddings, profile);
+                        start_lane(lane, req_idx, std::move(out.forward.logits), out.forward.hidden.data());
+                        just_filled[lane] = true;
                         continue;
                     }
-                    const size_t req_idx = next_req++;
-                    const auto & prompt = prompts[req_idx];
-                    const int64_t p_steps = active_prefix != nullptr ? active_prefix->steps : 0;
-                    const int64_t suffix_steps = prompt.steps - p_steps;
+                    // One group: lanes in order while the rows fit (at least one prompt).
+                    std::vector<size_t> lanes;
+                    std::vector<size_t> reqs;
+                    std::vector<GroupPrefillGraph::Segment> segments;
+                    std::vector<float> embeddings;
+                    int64_t rows = 0;
                     auto timing_start = Clock::now();
-                    const auto embeddings = build_slow_embeddings_slice(
-                        config, weights, prompt.matrix.data(), prompt.steps, p_steps, suffix_steps);
+                    while (at < idle.size() && next_req < total &&
+                           static_cast<int64_t>(lanes.size()) < GroupPrefillGraph::kMaxLanes) {
+                        const auto & prompt = prompts[next_req];
+                        const int64_t suffix_steps = prompt.steps - lane_skip;
+                        if (!lanes.empty() && rows + suffix_steps > kGroupRows) {
+                            break;
+                        }
+                        const size_t lane = idle[at++];
+                        const auto own = build_slow_embeddings_slice(
+                            config, weights, prompt.matrix.data(), prompt.steps, lane_skip, suffix_steps);
+                        embeddings.insert(embeddings.end(), own.begin(), own.end());
+                        segments.push_back({suffix_steps, static_cast<int64_t>(lane) * cache_capacity + lane_lead});
+                        lanes.push_back(lane);
+                        reqs.push_back(next_req++);
+                        rows += suffix_steps;
+                    }
+                    const int64_t padded = (rows + GroupPrefillGraph::kRowAlign - 1) / GroupPrefillGraph::kRowAlign *
+                                           GroupPrefillGraph::kRowAlign;
+                    if (lane_lead + segments.back().steps + (padded - rows) > cache_capacity) {
+                        throw std::runtime_error("Fish Audio group prefill padding does not fit the lane");
+                    }
+                    embeddings.resize(static_cast<size_t>(padded * config.text.dim), 0.0F);
                     profile.slow_embedding_ms += engine::debug::elapsed_ms(timing_start, Clock::now());
-                    timing_start = Clock::now();
-                    PrefillGraph prefill(
-                        runtime_,
-                        suffix_steps,
-                        step.prefill_target_cache(static_cast<int64_t>(lane)),
-                        active_prefix,
-                        prefill_allocator.get(),
-                        &prefill_constants,
-                        shared_kv != nullptr ? lane_lead : -1,
-                        shared_kv == nullptr);
-                    profile.graph_build_prefill_ms += engine::debug::elapsed_ms(timing_start, Clock::now());
-                    auto out = prefill.run(embeddings, profile);
-                    step.set_lane_prefilled(static_cast<int64_t>(lane), prompt.steps - lane_skip + lane_lead);
-
-                    slow_logits[lane] = std::move(out.forward.logits);
-                    std::copy(out.forward.hidden.begin(), out.forward.hidden.end(),
-                              prefill_hidden.begin() + static_cast<std::ptrdiff_t>(lane * static_cast<size_t>(config.text.dim)));
-                    slot_req[lane] = req_idx;
-                    slot_options[lane] = options[req_idx];
-                    state[lane].sample = SampleState{};
-                    state[lane].sample.seed = options[req_idx].seed;
-                    state[lane].sample.rng.seed(options[req_idx].seed);
-                    state[lane].sample.previous_main.assign(static_cast<size_t>(kRasWindow), 0);
-                    state[lane].frame.clear();
-                    state[lane].generated.clear();
-                    state[lane].frames = 0;
-                    state[lane].active = true;
-                    ++remaining;
-                    just_filled[lane] = true;
-                    any_filled = true;
-                }
-                if (!any_filled) {
-                    break;
+                    group_graph(padded).run(embeddings, segments, profile, group_logits, group_hidden);
+                    for (size_t k = 0; k < lanes.size(); ++k) {
+                        start_lane(lanes[k], reqs[k], std::move(group_logits[k]),
+                                   group_hidden.data() + k * static_cast<size_t>(config.text.dim));
+                        just_filled[lanes[k]] = true;
+                    }
                 }
                 sample_frames_batch(slow_logits, prefill_hidden, slot_options, state, false, profile, &just_filled);
                 keep_frames(&just_filled);
@@ -1694,6 +1803,222 @@ private:
         FishPrefillCacheTarget target_cache_;
         ggml_gallocr_t shared_allocator_ = nullptr;  // not owned
         ggml_tensor * mask_ = nullptr;                // set when shared_allocator_ is
+    };
+
+    // Prefill of several lanes in one graph (fish_audio.group_prefill): their prompts (after the shared prefix) one
+    // after another in one sequence of `rows` rows, each row seeing the prefix and the earlier rows of its own prompt
+    // (a block-diagonal causal mask), so the slow weights are read once for the whole group. The graph does not
+    // depend on the lanes or the prompt lengths: K/V rows go to the batch cache through set_rows at slots given per
+    // run, and the hidden state and logits are taken at each prompt's last row. One graph per padded row count
+    // serves the whole batch call; rows after the last prompt are padding, written past the end of its lane (masked
+    // there until generated tokens overwrite them).
+    class GroupPrefillGraph {
+    public:
+        static constexpr int64_t kRowAlign = 64;
+        static constexpr int64_t kMaxLanes = 16;
+
+        struct Segment {
+            int64_t steps = 0;       // the prompt's own rows
+            int64_t first_slot = 0;  // batch-cache slot (lane * capacity + row) of its first row
+        };
+
+        GroupPrefillGraph(
+            std::shared_ptr<const FishDualARWeightsRuntime> runtime,
+            int64_t rows,
+            const FishPrefillCacheTarget & target_cache,
+            const PrefixKVCache * prefix_cache,
+            ggml_gallocr_t allocator,
+            core::ConstantTensorCache & constants)
+            : runtime_(std::move(runtime)),
+              rows_(rows),
+              prefix_steps_(prefix_cache != nullptr ? prefix_cache->steps : 0) {
+            const auto & assets = runtime_->assets();
+            const auto & config = assets.config.text;
+            const size_t layers = runtime_->weights().slow_layers.size();
+            if (rows_ <= 0 || rows_ % kRowAlign != 0 || allocator == nullptr ||
+                target_cache.keys.size() != layers || target_cache.values.size() != layers) {
+                throw std::runtime_error("Fish Audio group prefill got invalid arguments");
+            }
+            constexpr size_t kNodes = 16384;
+            ggml_init_params params{
+                ggml_tensor_overhead() * kNodes * 2 + ggml_graph_overhead_custom(kNodes, false), nullptr, true};
+            ctx_.reset(ggml_init(params));
+            if (ctx_ == nullptr) {
+                throw std::runtime_error("failed to initialize Fish Audio group prefill context");
+            }
+            core::ModuleBuildContext ctx{ctx_.get(), "fish_audio.ar.group_prefill", runtime_->backend_type()};
+            auto input = core::make_tensor(ctx, GGML_TYPE_F32, core::TensorShape::from_dims({1, rows_, config.dim}));
+            input_ = input.tensor;
+            ggml_set_input(input_);
+            positions_ = ggml_new_tensor_1d(ctx_.get(), GGML_TYPE_I32, rows_);
+            ggml_set_input(positions_);
+            slots_ = ggml_new_tensor_1d(ctx_.get(), GGML_TYPE_I32, rows_);
+            ggml_set_input(slots_);
+            last_rows_ = ggml_new_tensor_1d(ctx_.get(), GGML_TYPE_I32, kMaxLanes);
+            ggml_set_input(last_rows_);
+            const auto mask_shape = core::TensorShape::from_dims({1, 1, rows_, prefix_steps_ + rows_});
+            const auto mask_dims = core::to_ggml_dims(mask_shape);
+            mask_ = ggml_new_tensor_4d(ctx_.get(), GGML_TYPE_F16, mask_dims[0], mask_dims[1], mask_dims[2], mask_dims[3]);
+            ggml_set_input(mask_);
+            const auto mask_value = core::wrap_tensor(mask_, mask_shape, GGML_TYPE_F16);
+            const auto last_value = core::wrap_tensor(last_rows_, core::TensorShape::from_dims({kMaxLanes}), GGML_TYPE_I32);
+
+            constants.begin_graph();
+            auto decoder = build_fish_causal_decoder(
+                ctx,
+                constants,
+                input,
+                core::wrap_tensor(positions_, core::TensorShape::from_dims({rows_}), GGML_TYPE_I32),
+                bind_slow_weights(constants, runtime_->weights(), config),
+                make_slow_decoder_config(config, runtime_->backend_type()),
+                assets.config.norm_fastlayer_input,
+                prefix_steps_ > 0 ? &prefix_cache->keys : nullptr,
+                prefix_steps_ > 0 ? &prefix_cache->values : nullptr,
+                prefix_steps_,
+                &mask_value,
+                &last_value);
+            graph_ = ggml_new_graph_custom(ctx_.get(), kNodes, false);
+            for (size_t layer_index = 0; layer_index < decoder.state.layers.size(); ++layer_index) {
+                const auto & layer = decoder.state.layers[layer_index];
+                if (!layer.key.has_value() || !layer.value.has_value()) {
+                    throw std::runtime_error("Fish Audio group prefill decoder did not produce K/V state");
+                }
+                for (int kv = 0; kv < 2; ++kv) {
+                    ggml_tensor * own = kv == 0 ? layer.key->tensor : layer.value->tensor;
+                    ggml_tensor * cache = kv == 0 ? target_cache.keys[layer_index].tensor
+                                                  : target_cache.values[layer_index].tensor;
+                    const int64_t row_elems = cache->ne[0] * cache->ne[1];
+                    if (ggml_nelements(own) != row_elems * rows_ || !ggml_is_contiguous(cache)) {
+                        throw std::runtime_error("Fish Audio group prefill K/V shape does not match the batch cache");
+                    }
+                    if (own->type != GGML_TYPE_F32) {
+                        own = ggml_cast(ctx_.get(), own, GGML_TYPE_F32);
+                    } else if (!ggml_is_contiguous(own)) {
+                        own = ggml_cont(ctx_.get(), own);
+                    }
+                    ggml_tensor * flat = ggml_reshape_2d(ctx_.get(), cache, row_elems, cache->ne[2] * cache->ne[3]);
+                    ggml_build_forward_expand(
+                        graph_,
+                        ggml_set_rows(ctx_.get(), flat, ggml_reshape_2d(ctx_.get(), own, row_elems, rows_), slots_));
+                }
+            }
+            hidden_ = decoder.hidden.tensor;
+            logits_ = decoder.logits.tensor;
+            ggml_set_output(hidden_);
+            ggml_set_output(logits_);
+            ggml_build_forward_expand(graph_, logits_);
+            ggml_build_forward_expand(graph_, hidden_);
+            constants.finish_graph();
+            constants.ensure_uploaded();
+            if (ggml_nelements(hidden_) != config.dim * kMaxLanes ||
+                ggml_nelements(logits_) != config.vocab_size * kMaxLanes) {
+                throw std::runtime_error("Fish Audio group prefill output shape mismatch");
+            }
+            if (!ggml_gallocr_reserve(allocator, graph_) || !ggml_gallocr_alloc_graph(allocator, graph_)) {
+                throw std::runtime_error("failed to allocate Fish Audio group prefill graph");
+            }
+        }
+
+        ~GroupPrefillGraph() {
+            core::release_backend_graph_resources(runtime_->backend(), graph_);
+        }
+
+        GroupPrefillGraph(const GroupPrefillGraph &) = delete;
+        GroupPrefillGraph & operator=(const GroupPrefillGraph &) = delete;
+
+        int64_t rows() const noexcept { return rows_; }
+
+        // embeddings: the segments' rows one after another, rows() * dim (padding rows zero). Fills logits[k] and
+        // hidden rows k (dim each) for segment k.
+        void run(const std::vector<float> & embeddings, const std::vector<Segment> & segments, FishARProfile & profile,
+                 std::vector<std::vector<float>> & logits, std::vector<float> & hidden) {
+            const auto & config = runtime_->assets().config.text;
+            const int64_t lanes = static_cast<int64_t>(segments.size());
+            if (static_cast<int64_t>(embeddings.size()) != rows_ * config.dim || lanes <= 0 || lanes > kMaxLanes) {
+                throw std::runtime_error("Fish Audio group prefill input size mismatch");
+            }
+            ++profile.prefill_runs;
+            profile.prefill_lanes += lanes;
+            auto timing_start = Clock::now();
+            const int64_t keys = prefix_steps_ + rows_;
+            const auto visible = ggml_fp32_to_fp16(0.0F);
+            positions_host_.assign(static_cast<size_t>(rows_), 0);
+            slots_host_.assign(static_cast<size_t>(rows_), 0);
+            last_host_.assign(static_cast<size_t>(kMaxLanes), 0);
+            mask_host_.assign(static_cast<size_t>(rows_ * keys), ggml_fp32_to_fp16(-INFINITY));
+            const auto fill_row = [&](int64_t row, int64_t own_begin, int64_t step, int64_t slot) {
+                positions_host_[static_cast<size_t>(row)] = static_cast<int32_t>(prefix_steps_ + step);
+                slots_host_[static_cast<size_t>(row)] = static_cast<int32_t>(slot);
+                auto * mask_row = mask_host_.data() + row * keys;
+                std::fill_n(mask_row, prefix_steps_, visible);
+                std::fill(mask_row + prefix_steps_ + own_begin, mask_row + prefix_steps_ + row + 1, visible);
+            };
+            int64_t row = 0;
+            for (int64_t k = 0; k < lanes; ++k) {
+                const auto & segment = segments[static_cast<size_t>(k)];
+                for (int64_t step = 0; step < segment.steps; ++step) {
+                    fill_row(row + step, row, step, segment.first_slot + step);
+                }
+                row += segment.steps;
+                last_host_[static_cast<size_t>(k)] = static_cast<int32_t>(row - 1);
+            }
+            if (row > rows_) {
+                throw std::runtime_error("Fish Audio group prefill segments exceed the graph rows");
+            }
+            // Padding: continues the last prompt in its lane (see the class comment), each row seeing only itself.
+            const auto & last = segments.back();
+            for (int64_t pad = row; pad < rows_; ++pad) {
+                const int64_t step = last.steps + (pad - row);
+                fill_row(pad, pad, step, last.first_slot + step);
+            }
+            ggml_backend_t backend = runtime_->backend();
+            ggml_backend_tensor_set(input_, embeddings.data(), 0, embeddings.size() * sizeof(float));
+            ggml_backend_tensor_set(positions_, positions_host_.data(), 0, positions_host_.size() * sizeof(int32_t));
+            ggml_backend_tensor_set(slots_, slots_host_.data(), 0, slots_host_.size() * sizeof(int32_t));
+            ggml_backend_tensor_set(last_rows_, last_host_.data(), 0, last_host_.size() * sizeof(int32_t));
+            ggml_backend_tensor_set(mask_, mask_host_.data(), 0, mask_host_.size() * sizeof(ggml_fp16_t));
+            profile.prefill_input_upload_ms += engine::debug::elapsed_ms(timing_start, Clock::now());
+            core::set_backend_threads(backend, runtime_->threads());
+            timing_start = Clock::now();
+            const ggml_status status = core::compute_backend_graph(backend, graph_, nullptr, "fish_audio.ar.group_prefill");
+            ggml_backend_synchronize(backend);
+            profile.prefill_graph_ms += engine::debug::elapsed_ms(timing_start, Clock::now());
+            if (status != GGML_STATUS_SUCCESS) {
+                throw std::runtime_error("Fish Audio group prefill graph compute failed");
+            }
+            timing_start = Clock::now();
+            const size_t vocab = static_cast<size_t>(config.vocab_size);
+            const size_t dim = static_cast<size_t>(config.dim);
+            logits_host_.resize(static_cast<size_t>(lanes) * vocab);
+            hidden.resize(static_cast<size_t>(lanes) * dim);
+            ggml_backend_tensor_get(logits_, logits_host_.data(), 0, logits_host_.size() * sizeof(float));
+            ggml_backend_tensor_get(hidden_, hidden.data(), 0, hidden.size() * sizeof(float));
+            logits.resize(static_cast<size_t>(lanes));
+            for (size_t k = 0; k < static_cast<size_t>(lanes); ++k) {
+                logits[k].assign(logits_host_.begin() + static_cast<std::ptrdiff_t>(k * vocab),
+                                 logits_host_.begin() + static_cast<std::ptrdiff_t>((k + 1) * vocab));
+            }
+            profile.prefill_output_read_ms += engine::debug::elapsed_ms(timing_start, Clock::now());
+        }
+
+    private:
+        std::shared_ptr<const FishDualARWeightsRuntime> runtime_;
+        int64_t rows_ = 0;
+        int64_t prefix_steps_ = 0;
+        std::unique_ptr<ggml_context, GgmlContextDeleter> ctx_;
+        ggml_tensor * input_ = nullptr;
+        ggml_tensor * positions_ = nullptr;
+        ggml_tensor * slots_ = nullptr;
+        ggml_tensor * last_rows_ = nullptr;
+        ggml_tensor * mask_ = nullptr;
+        ggml_tensor * hidden_ = nullptr;
+        ggml_tensor * logits_ = nullptr;
+        ggml_cgraph * graph_ = nullptr;
+        std::vector<int32_t> positions_host_;
+        std::vector<int32_t> slots_host_;
+        std::vector<int32_t> last_host_;
+        std::vector<ggml_fp16_t> mask_host_;
+        std::vector<float> logits_host_;
     };
 
     class StepGraph {
@@ -3292,6 +3617,7 @@ private:
         engine::debug::timing_log_scalar("fish_audio.ar.profile.sample_high_ms", profile.sample_high_ms);
         engine::debug::timing_log_scalar("fish_audio.ar.profile.sample_fast_ms", profile.sample_fast_ms);
         engine::debug::trace_log_scalar("fish_audio.ar.profile.prefill_runs", profile.prefill_runs);
+        engine::debug::trace_log_scalar("fish_audio.ar.profile.prefill_lanes", profile.prefill_lanes);
         engine::debug::trace_log_scalar("fish_audio.ar.profile.step_runs", profile.step_runs);
         engine::debug::trace_log_scalar("fish_audio.ar.profile.fast_runs", profile.fast_runs);
         engine::debug::trace_log_scalar("fish_audio.ar.profile.generated_frames", profile.generated_frames);
@@ -3304,6 +3630,7 @@ private:
     uint64_t prefix_generation_ = 0;
     std::unique_ptr<FishSharedPrefixKV> shared_prefix_;
     bool shared_prefix_enabled_ = true;
+    bool group_prefill_enabled_ = true;
     std::unique_ptr<StepGraph> step_graph_;
     std::unique_ptr<FastGraph> fast_graph_;
 #ifdef ENGINE_HAS_HIP_FISH_FAST_SAMPLER
@@ -3356,6 +3683,10 @@ void FishAudioDualARRuntime::set_kv_cache_type(ggml_type type) {
 
 void FishAudioDualARRuntime::set_shared_prefix(bool enabled) {
     impl_->set_shared_prefix(enabled);
+}
+
+void FishAudioDualARRuntime::set_group_prefill(bool enabled) {
+    impl_->set_group_prefill(enabled);
 }
 
 bool FishAudioDualARRuntime::supports_batch(const FishAudioGenerationOptions & options) const {

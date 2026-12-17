@@ -214,6 +214,13 @@
         "description": "Native batch (CUDA/HIP): hold the prompt prefix every request shares (the voice reference) once for all lanes instead of a copy in each lane. Default true.",
         "required": false,
         "default": true
+      },
+      {
+        "name": "group_prefill",
+        "type": "bool",
+        "description": "Native batch (CUDA/HIP), with shared_prefix: prefill several new requests in one graph, and refill lanes once an eighth of them is free. Default true.",
+        "required": false,
+        "default": true
       }
     ],
     "load": []

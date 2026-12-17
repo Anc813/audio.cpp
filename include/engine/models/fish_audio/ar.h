@@ -40,6 +40,8 @@ public:
     void set_kv_cache_type(ggml_type type);
     // Native batches hold a common prompt prefix (the voice reference) once for all lanes instead of a copy in each.
     void set_shared_prefix(bool enabled);
+    // Native batches prefill several new prompts in one graph (needs the shared prefix, or no common prefix).
+    void set_group_prefill(bool enabled);
     bool supports_batch(const FishAudioGenerationOptions & options) const;
     // 2 to kMaxBatch prompts generated together, one KV lane each. on_done(index, codes) is called as each one ends
     // (im_end or its max_new_tokens), so shorter prompts are reported first; the result holds every prompt's codes.

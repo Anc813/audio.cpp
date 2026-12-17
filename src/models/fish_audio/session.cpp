@@ -441,6 +441,9 @@ FishAudioSession::FishAudioSession(
     if (const auto value = runtime::find_option(options.options, {"fish_audio.shared_prefix"})) {
         generator_->set_shared_prefix(runtime::parse_bool_option(*value, "fish_audio.shared_prefix"));
     }
+    if (const auto value = runtime::find_option(options.options, {"fish_audio.group_prefill"})) {
+        generator_->set_group_prefill(runtime::parse_bool_option(*value, "fish_audio.group_prefill"));
+    }
     const auto reference_dir = runtime::find_option(options.options, {"fish_audio.reference_cache_dir"}).value_or("");
     if (!reference_dir.empty()) {
         try {

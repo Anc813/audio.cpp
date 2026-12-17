@@ -61,6 +61,7 @@ runtime::ModelCliInterface cli(const FishAudioAssets &) {
         {"fish_audio.codec_window_frames", "int", "Offline codec decode window in frames; bounds codec device memory by the window. 0 decodes the whole generation in one graph; default 0. Try 32 where the whole decode does not fit on the device.", false, "0", "0"},
         {"fish_audio.codec_overlap", "true|false", "Decode offline codec windows on a worker while the AR model generates; needs codec_window_frames > 0. In a native batch, decodes each finished sequence on a worker while the batched steps go on (any window). Default false.", false, "false"},
         {"fish_audio.shared_prefix", "true|false", "Native batch (CUDA/HIP): hold the prompt prefix every request shares (the voice reference) once for all lanes instead of a copy in each lane; attends to it with one product for all lanes. Default true.", false, "true"},
+        {"fish_audio.group_prefill", "true|false", "Native batch (CUDA/HIP), with shared_prefix: prefill several new requests in one graph, and refill lanes once an eighth of them is free. Default true.", false, "true"},
     };
     return out;
 }
