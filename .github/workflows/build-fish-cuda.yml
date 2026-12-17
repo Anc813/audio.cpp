@@ -9,6 +9,7 @@ on:
       - fish-pad256
       - fish-shared-prefix
       - fish-async-codec
+      - fish-batch-64
 
 jobs:
   build-windows-cuda-fish:
@@ -34,7 +35,7 @@ jobs:
             -DENGINE_ENABLE_CPU_ALL_VARIANTS=ON ^
             -DAUDIOCPP_MODEL_SET=custom -DAUDIOCPP_MODELS=fish_audio ^
             "-DCMAKE_CUDA_ARCHITECTURES=89" ^
-            -DAUDIOCPP_VERSION=fish-shared-prefix-1 ^
+            -DAUDIOCPP_VERSION=fish-batch-64-1 ^
             -DAUDIOCPP_DEPLOYMENT_BUILD=ON -DCUDAToolkit_ROOT="%CUDA_PATH%"
           cmake --build build --config Release -j %NUMBER_OF_PROCESSORS% --target audiocpp_server
 
@@ -47,5 +48,5 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: fish-shared-prefix-1-windows-cuda13-sm89
+          name: fish-batch-64-1-windows-cuda13-sm89
           path: build/bin/*

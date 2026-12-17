@@ -15,7 +15,7 @@ namespace engine::models::fish_audio {
 class FishAudioDualARRuntime {
 public:
     // Largest native batch; batches run at power-of-two lane counts up to kMaxBatch.
-    static constexpr int64_t kMaxBatch = 32;
+    static constexpr int64_t kMaxBatch = 64;
     static constexpr int64_t kDefaultMaxBatch = 16;
 
     FishAudioDualARRuntime(

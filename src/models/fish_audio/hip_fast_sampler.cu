@@ -382,7 +382,7 @@ void hip_fast_sampler_prepare_step_rows(
         position < 0 || mask_length <= 0 || position >= mask_length || rows <= 0 || rows > ws->max_rows) {
         throw std::invalid_argument("HIP Fish fast step preparation received invalid arguments");
     }
-    constexpr int threads = 32;
+    constexpr int threads = kHipFastSamplerMaxRows;
     static_assert(threads >= kHipFastSamplerMaxRows, "one thread per lane for the slot and mask updates");
     hipLaunchKernelGGL(
         prepare_fast_step_kernel,

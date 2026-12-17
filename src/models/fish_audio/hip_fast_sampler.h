@@ -6,7 +6,7 @@ namespace engine::models::fish_audio::detail {
 
 constexpr int kHipFastSamplerMaxTopK = 256;
 // The most rows (batched fast-AR lanes) one workspace serves.
-constexpr int kHipFastSamplerMaxRows = 32;
+constexpr int kHipFastSamplerMaxRows = 64;
 
 struct HipFastTopKResult {
     int32_t count = 0;
