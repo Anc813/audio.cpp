@@ -671,17 +671,24 @@ void FishAudioSession::run_batch(const std::vector<runtime::TaskRequest> & reque
     std::stable_sort(batched.begin(), batched.end(), [](const Pending & lhs, const Pending & rhs) {
         return lhs.text_bytes > rhs.text_bytes;
     });
-    // Pass the full queue into continuous batching (up to 256 per wave so memory stays bounded).
-    constexpr size_t kMaxContinuousWave = 256;
-    for (size_t begin = 0; begin < batched.size(); begin += kMaxContinuousWave) {
-        const size_t end = std::min(batched.size(), begin + kMaxContinuousWave);
+    // Pass the full queue into continuous batching, in waves of up to kMaxContinuousWave requests so host memory
+    // stays bounded. Each wave takes every n-th request of the sorted queue (n = number of waves), so every wave
+    // still goes from long to short and its tail is filled with short requests; consecutive slices would give the
+    // first wave only the longest requests and leave its lanes half empty at its end.
+    constexpr size_t kMaxContinuousWave = 2048;
+    const size_t waves = (batched.size() + kMaxContinuousWave - 1) / kMaxContinuousWave;
+    for (size_t wave = 0; wave < waves; ++wave) {
+        std::vector<size_t> members;
+        for (size_t member = wave; member < batched.size(); member += waves) {
+            members.push_back(member);
+        }
         size_t rounds = 0;
-        for (size_t member = begin; member < end; ++member) {
+        for (const size_t member : members) {
             rounds = std::max(rounds, batched[member].chunks.size());
         }
         for (size_t round = 0; round < rounds; ++round) {
             std::vector<size_t> lanes;
-            for (size_t member = begin; member < end; ++member) {
+            for (const size_t member : members) {
                 if (round < batched[member].chunks.size()) {
                     lanes.push_back(member);
                 }
