@@ -277,6 +277,27 @@ void apply_batched_static_rope(
     if (q.shape.dims[1] != 1 || positions.shape.rank != 1 || positions.shape.dims[0] != q.shape.dims[0]) {
         throw std::runtime_error("Qwen decoder batched static-cache RoPE positions must be [1] or [batch]");
     }
+    if (ctx.backend_type != core::BackendType::Vulkan) {
+        // One RoPE for all lanes: [batch, 1, heads, dim] read as a [1, batch, heads, dim] sequence, whose per-row
+        // positions are the per-lane positions. (A RoPE per lane plus the concat was ~4600 RoPE launches and
+        // ~9000 device copies per Fish step at 64 lanes.)
+        const auto rope_lanes = [&](const core::TensorValue & value) {
+            auto rows = ggml_is_contiguous(value.tensor)
+                ? value
+                : core::wrap_tensor(ggml_cont(ctx.ggml, value.tensor), value.shape, value.type);
+            rows = core::reshape_tensor(
+                ctx, rows,
+                core::TensorShape::from_dims({1, value.shape.dims[0], value.shape.dims[2], value.shape.dims[3]}));
+            auto rotated = RoPEModule(rope).build(ctx, rows, positions, rope_factors);
+            if (!ggml_is_contiguous(rotated.tensor)) {
+                rotated = core::wrap_tensor(ggml_cont(ctx.ggml, rotated.tensor), rotated.shape, rotated.type);
+            }
+            return core::reshape_tensor(ctx, rotated, value.shape);
+        };
+        q = rope_lanes(q);
+        k = rope_lanes(k);
+        return;
+    }
     std::vector<core::TensorValue> q_rows;
     std::vector<core::TensorValue> k_rows;
     q_rows.reserve(static_cast<size_t>(q.shape.dims[0]));
