@@ -11,6 +11,7 @@ on:
       - fish-async-codec
       - fish-batch-64
       - fish-group-prefill
+      - fish-codec-im2col
 
 jobs:
   build-windows-cuda-fish:
@@ -36,7 +37,7 @@ jobs:
             -DENGINE_ENABLE_CPU_ALL_VARIANTS=ON ^
             -DAUDIOCPP_MODEL_SET=custom -DAUDIOCPP_MODELS=fish_audio ^
             "-DCMAKE_CUDA_ARCHITECTURES=89" ^
-            -DAUDIOCPP_VERSION=fish-group-prefill-3 ^
+            -DAUDIOCPP_VERSION=fish-codec-im2col-1 ^
             -DAUDIOCPP_DEPLOYMENT_BUILD=ON -DCUDAToolkit_ROOT="%CUDA_PATH%"
           cmake --build build --config Release -j %NUMBER_OF_PROCESSORS% --target audiocpp_server
 
@@ -49,5 +50,5 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: fish-group-prefill-3-windows-cuda13-sm89
+          name: fish-codec-im2col-1-windows-cuda13-sm89
           path: build/bin/*

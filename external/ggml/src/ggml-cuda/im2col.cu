@@ -48,6 +48,48 @@ static __global__ void im2col_f32_tiled_3x3(
 #define MAX_GRIDDIM_Y 65535
 #define MAX_GRIDDIM_Z 65535
 
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+// 1D im2col (KH == IH == OH == 1) through a 32x32 shared tile: the load walks output positions, which are
+// contiguous in the time-fast input, and the store walks the IC*KW columns, which are contiguous in dst. The
+// generic kernel walks columns for both, so its loads hit one input row per channel (Fish DAC decoder convs:
+// a third of the codec's GPU time). Same values, only the memory order of the work changes.
+template <typename T>
+static __global__ void im2col_1d_tiled(
+        const float * __restrict__ x, T * __restrict__ dst, int64_t IW, int64_t OW, int64_t KW,
+        int64_t K, int64_t positions, int64_t channel_stride, int64_t batch_stride,
+        int s0, int p0, int d0) {
+    __shared__ float tile[32][33];
+    const int64_t k_base = int64_t(blockIdx.x) * 32;
+    for (int64_t base = int64_t(blockIdx.y) * 32; base < positions; base += int64_t(gridDim.y) * 32) {
+        const int64_t pos = base + threadIdx.x;
+        const int64_t ow = pos % OW;
+        const int64_t batch = pos / OW;
+#pragma unroll
+        for (int j = 0; j < 32; j += 8) {
+            const int64_t k = k_base + threadIdx.y + j;
+            const int64_t channel = k / KW;
+            const int64_t kw = k - channel * KW;
+            const int64_t iw = ow * s0 + kw * d0 - p0;
+            float value = 0.0f;
+            if (pos < positions && k < K && iw >= 0 && iw < IW) {
+                value = x[batch * batch_stride + channel * channel_stride + iw];
+            }
+            tile[threadIdx.y + j][threadIdx.x] = value;
+        }
+        __syncthreads();
+#pragma unroll
+        for (int j = 0; j < 32; j += 8) {
+            const int64_t out_pos = base + threadIdx.y + j;
+            const int64_t out_k = k_base + threadIdx.x;
+            if (out_pos < positions && out_k < K) {
+                dst[out_pos * K + out_k] = T(tile[threadIdx.x][threadIdx.y + j]);
+            }
+        }
+        __syncthreads();
+    }
+}
+#endif
+
 template <typename T>
 static  __global__ void im2col_kernel(
         const float * x, T * dst,
@@ -266,6 +308,15 @@ static void im2col_cuda(const float * x, T* dst,
         }
         return;
     }
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    if (KH == 1 && IH == 1 && OH == 1 && IC_KH_KW >= 32 && N * OW >= 32) {
+        const int64_t positions = N * OW;
+        const dim3 grid((IC_KH_KW + 31) / 32, MIN((positions + 31) / 32, MAX_GRIDDIM_Y));
+        im2col_1d_tiled<<<grid, dim3(32, 8), 0, stream>>>(x, dst, IW, OW, KW,
+            IC_KH_KW, positions, IC_IH_IW, IH_IW, s0, p0, d0);
+        return;
+    }
+#endif
     dim3 block_nums(num_blocks, MIN(OW, MAX_GRIDDIM_Y), MIN(N_OH, MAX_GRIDDIM_Z));
     im2col_kernel<<<block_nums, MIN(IC_KH_KW, CUDA_IM2COL_BLOCK_SIZE) , 0, stream>>>(x, dst, IC, IW, IH, OH, OW, KW, KH,
                                                                                      IC_IH_IW, IH_IW, N_OH, KH_KW, IC_KH_KW,
