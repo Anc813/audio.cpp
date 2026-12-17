@@ -1066,10 +1066,18 @@ DecoderLayerOutputs DecoderLayerModule::build_with_static_cache_tail_batched(
         const int64_t rows = group * batch * kv_heads;
         const float scale = config_.attention_scale.value_or(1.0F / std::sqrt(static_cast<float>(dim)));
         ggml_tensor * mask_full = shared_prefix->head_mask->tensor;
+        const ggml_tensor * select = shared_prefix->row_select.tensor;
+        const ggml_tensor * index = shared_prefix->row_index.tensor;
         if (shared_prefix->key.tensor->ne[0] != dim || shared_prefix->key.tensor->ne[2] != kv_heads ||
             shared_prefix->value_t.tensor->ne[0] != prefix_steps || shared_prefix->value_t.tensor->ne[1] != dim ||
+            shared_prefix->value_t.tensor->ne[2] != kv_heads ||
+            mask_full->type != GGML_TYPE_F16 || mask_full->ne[0] < group || mask_full->ne[1] != 1 ||
             mask_full->ne[2] != heads || mask_full->ne[3] != batch ||
-            cache_value.tensor->ne[0] != dim || cache_value.tensor->ne[1] != kv_heads) {
+            cache_value.tensor->ne[0] != dim || cache_value.tensor->ne[1] != kv_heads ||
+            cache_value.tensor->ne[2] < group || cache_value.tensor->ne[3] != batch ||
+            select->type != GGML_TYPE_F32 || select->ne[0] != group || select->ne[1] != 1 ||
+            select->ne[2] != heads || (select->ne[3] != 1 && select->ne[3] != batch) ||
+            index->type != GGML_TYPE_I32 || ggml_nelements(index) != group) {
             throw std::runtime_error("Qwen decoder shared prefix tensor shapes do not match the layer");
         }
 
@@ -1097,18 +1105,17 @@ DecoderLayerOutputs DecoderLayerModule::build_with_static_cache_tail_batched(
         // output of query head h*group + g.
         prefix_out = ggml_reshape_4d(g, prefix_out, dim, group, batch, kv_heads);
         prefix_out = ggml_cont(g, ggml_permute(g, prefix_out, 0, 2, 3, 1));  // [dim, kv_heads, group, batch]
-        ggml_tensor * value_rows = ggml_view_4d(
-            g, attention_value_cache.tensor, dim, kv_heads, group, batch,
-            attention_value_cache.tensor->nb[1], attention_value_cache.tensor->nb[2],
-            attention_value_cache.tensor->nb[3], 0);
-        ggml_tensor * value_written = ggml_cpy(g, prefix_out, value_rows);
+        // set_rows rather than a cpy into a view: a Q8_0 cpy runs one thread per block.
+        ggml_tensor * value_flat = ggml_reshape_3d(
+            g, attention_value_cache.tensor, dim * kv_heads, attention_value_cache.tensor->ne[2], batch);
+        ggml_tensor * value_written = ggml_set_rows(
+            g, value_flat, ggml_reshape_3d(g, prefix_out, dim * kv_heads, group, batch),
+            ggml_reshape_2d(g, shared_prefix->row_index.tensor, group, 1));
         // The whole cache again, now depending on the write, for the attention below.
         attention_value_cache = core::wrap_tensor(
-            ggml_view_4d(
+            ggml_reshape_4d(
                 g, value_written, attention_value_cache.tensor->ne[0], attention_value_cache.tensor->ne[1],
-                attention_value_cache.tensor->ne[2], attention_value_cache.tensor->ne[3],
-                attention_value_cache.tensor->nb[1], attention_value_cache.tensor->nb[2],
-                attention_value_cache.tensor->nb[3], 0),
+                attention_value_cache.tensor->ne[2], attention_value_cache.tensor->ne[3]),
             attention_value_cache.shape,
             attention_value_cache.type);
 
@@ -1117,8 +1124,10 @@ DecoderLayerOutputs DecoderLayerModule::build_with_static_cache_tail_batched(
         lse = ggml_reshape_3d(g, lse, group, batch, kv_heads);
         lse = ggml_cont(g, ggml_permute(g, lse, 0, 2, 1, 3));  // [group, kv_heads, batch]
         lse = ggml_reshape_4d(g, lse, 1, 1, heads, batch);
-        ggml_tensor * row_logits = ggml_add(
-            g, ggml_repeat_4d(g, shared_prefix->row_select.tensor, group, 1, heads, batch), lse);  // [group, 1, heads, batch]
+        ggml_tensor * select_rows = select->ne[3] == batch
+            ? shared_prefix->row_select.tensor
+            : ggml_repeat_4d(g, shared_prefix->row_select.tensor, group, 1, heads, batch);
+        ggml_tensor * row_logits = ggml_add(g, select_rows, lse);  // [group, 1, heads, batch]
         ggml_tensor * mask_rows = ggml_view_4d(
             g, mask_full, group, 1, heads, batch, mask_full->nb[1], mask_full->nb[2], mask_full->nb[3], 0);
         ggml_tensor * mask_written = ggml_cpy(g, row_logits, mask_rows);

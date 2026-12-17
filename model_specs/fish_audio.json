@@ -207,6 +207,13 @@
         "description": "Decode offline codec windows on a worker while the AR model generates; needs codec_window_frames > 0. Default false.",
         "required": false,
         "default": false
+      },
+      {
+        "name": "shared_prefix",
+        "type": "bool",
+        "description": "Native batch (CUDA/HIP): hold the prompt prefix every request shares (the voice reference) once for all lanes instead of a copy in each lane. Default true.",
+        "required": false,
+        "default": true
       }
     ],
     "load": []

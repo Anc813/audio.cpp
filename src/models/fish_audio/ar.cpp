@@ -873,6 +873,7 @@ struct FishSharedPrefixKV {
     std::vector<core::TensorValue> keys;      // per layer, ggml ne [head_dim, prefix_steps, kv_heads] F16
     std::vector<core::TensorValue> values_t;  // per layer, ggml ne [prefix_steps, head_dim, kv_heads] F16
     core::TensorValue row_select;             // ggml ne [group, 1, heads, 1] F32
+    core::TensorValue row_index;              // ggml ne [group] I32: 0 .. group - 1
 };
 
 // The static decoder over [batch, 1, hidden] inputs, one KV lane per sequence ([batch, steps, heads, head_dim]
@@ -908,13 +909,19 @@ FishBatchedDecoderOutputs build_fish_static_decoder_batched(
             ggml_repeat_4d(ctx.ggml, attention_mask.tensor, steps, 1, heads, batch),
             core::TensorShape::from_dims({batch, heads, 1, steps}),
             GGML_TYPE_F16);
+        const int64_t group = shared_prefix->group;
+        const core::TensorValue row_select = core::wrap_tensor(
+            ggml_repeat_4d(ctx.ggml, shared_prefix->row_select.tensor, group, 1, heads, batch),
+            core::TensorShape::from_dims({batch, heads, 1, group}),
+            GGML_TYPE_F32);
         const modules::DecoderLayerModule layer_module(modules::decoder_layer_config_from_stack(config.stack));
         auto x = input;
         for (size_t layer = 0; layer < weights.stack.layers.size(); ++layer) {
             modules::DecoderBatchedSharedPrefixLayer layer_prefix{
                 shared_prefix->keys[layer],
                 shared_prefix->values_t[layer],
-                shared_prefix->row_select,
+                row_select,
+                shared_prefix->row_index,
                 &head_mask,
             };
             auto out = layer_module.build_with_static_cache_tail_batched(
@@ -1412,6 +1419,7 @@ public:
         batch_fast_graph_.reset();
 #endif
         prefill_graph_.reset();
+        shared_prefix_.reset();
         step_graph_.reset();
         fast_graph_.reset();
     }
@@ -2937,6 +2945,11 @@ private:
             shared_prefix_->prefix_steps == prefix.steps) {
             return shared_prefix_.get();
         }
+#ifdef ENGINE_HAS_HIP_FISH_FAST_SAMPLER
+        // The step graph points at the old prefix: drop it first (it is rebuilt anyway) so it never dangles and
+        // its memory is free for the new prefix.
+        batch_step_graph_.reset();
+#endif
         shared_prefix_.reset();
         const auto build_start = Clock::now();
         const auto & text = runtime_->assets().config.text;
@@ -2953,7 +2966,7 @@ private:
         shared->source_generation = prefix_generation_;
         shared->prefix_steps = steps;
         shared->group = heads / kv_heads;
-        shared->ctx.reset(ggml_init({ggml_tensor_overhead() * (2 * layers + 4), nullptr, true}));
+        shared->ctx.reset(ggml_init({ggml_tensor_overhead() * (2 * layers + 8), nullptr, true}));
         if (shared->ctx == nullptr) {
             throw std::runtime_error("failed to initialize Fish Audio shared prefix context");
         }
@@ -2971,6 +2984,10 @@ private:
             ggml_new_tensor_4d(shared->ctx.get(), GGML_TYPE_F32, shared->group, 1, heads, 1),
             core::TensorShape::from_dims({1, heads, 1, shared->group}),
             GGML_TYPE_F32);
+        shared->row_index = core::wrap_tensor(
+            ggml_new_tensor_1d(shared->ctx.get(), GGML_TYPE_I32, shared->group),
+            core::TensorShape::from_dims({shared->group}),
+            GGML_TYPE_I32);
         shared->buffer.reset(ggml_backend_alloc_ctx_tensors(shared->ctx.get(), runtime_->backend()));
         if (shared->buffer == nullptr) {
             throw std::runtime_error("failed to allocate Fish Audio shared prefix tensors");
@@ -2983,6 +3000,11 @@ private:
             }
         }
         ggml_backend_tensor_set(shared->row_select.tensor, select.data(), 0, select.size() * sizeof(float));
+        std::vector<int32_t> row_index(static_cast<size_t>(shared->group));
+        for (int64_t row = 0; row < shared->group; ++row) {
+            row_index[static_cast<size_t>(row)] = static_cast<int32_t>(row);
+        }
+        ggml_backend_tensor_set(shared->row_index.tensor, row_index.data(), 0, row_index.size() * sizeof(int32_t));
 
         // The prefix cache is ggml ne [head_dim, kv_heads, steps, 1]: permute into the shared layouts.
         const size_t nodes = 4 * layers + 16;

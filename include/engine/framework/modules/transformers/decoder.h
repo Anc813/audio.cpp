@@ -164,8 +164,10 @@ struct DecoderLayerWeights {
 struct DecoderBatchedSharedPrefixLayer {
     core::TensorValue key;      // ggml ne [head_dim, prefix_steps, kv_heads], contiguous F16
     core::TensorValue value_t;  // ggml ne [prefix_steps, head_dim, kv_heads], contiguous F16 (transposed values)
-    // ggml ne [group, 1, num_heads, 1] F32: 0 where row == head % group, -inf elsewhere.
+    // ggml ne [group, 1, num_heads, 1 or batch] F32: 0 where row == head % group, -inf elsewhere. Pass it already
+    // repeated over the batch to save a repeat in every layer.
     core::TensorValue row_select;
+    core::TensorValue row_index;  // ggml ne [group] I32: 0, 1, ..., group - 1
     // In: the step's per-head mask, ggml ne [attention_steps, 1, num_heads, batch] F16. Out: the same tensor with
     // this layer's rows [0, group) written; the attention of the layer reads the returned tensor.
     core::TensorValue * head_mask = nullptr;
