@@ -38,6 +38,17 @@ std::string model_request_params_json(
     const std::optional<std::filesystem::path> &model_spec_override,
     const std::filesystem::path &model_path);
 std::string json_quote(std::string_view value);
+
+// Fish Audio /v1/tasks/batch: the requests of a batch usually name one voice_ref file. When every request names
+// the same file, this is a key for it (path, size, write time), else empty. The batch then reads the file for its
+// first request only and tags every request with the key; the session caches the reference codes under it, so
+// the others need no audio. That saves, per request, a WAV read, copies of the samples and a hash of them.
+std::string shared_batch_voice_ref(const engine::io::json::Value::Array &entries, std::string_view family,
+                                   const std::filesystem::path &base_dir);
+// One request of a batch, as cli::build_request_from_json builds it, with the shared voice_ref applied.
+engine::runtime::TaskRequest build_batch_request(const engine::io::json::Value &request_json, bool first,
+                                                 const std::string &shared_voice_ref,
+                                                 const std::filesystem::path &base_dir);
 std::filesystem::path resolve_path(const std::filesystem::path &base,
                                    const std::filesystem::path &path);
 std::optional<std::string>

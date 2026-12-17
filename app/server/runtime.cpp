@@ -2189,9 +2189,12 @@ HttpResponse ServerState::handle_generic_batch(const std::string & body_text) {
             "invalid_request_error");
     }
 
+    const auto & entries = request_values->as_array();
+    const auto shared_voice_ref = shared_batch_voice_ref(entries, model.config.family, request_base_);
     std::vector<engine::runtime::TaskRequest> requests;
-    requests.reserve(request_values->as_array().size());
-    for (const auto & request_json : request_values->as_array()) {
+    requests.reserve(entries.size());
+    for (size_t index = 0; index < entries.size(); ++index) {
+        const auto & request_json = entries[index];
         if (!request_json.is_object()) {
             return error_response(
                 400,
@@ -2201,7 +2204,7 @@ HttpResponse ServerState::handle_generic_batch(const std::string & body_text) {
         requests.push_back(apply_default_request_options(
             model.config.default_request_options,
             drop_unsupported_language_option(
-                minitts::cli::build_request_from_json(request_json, request_base_),
+                build_batch_request(request_json, index == 0, shared_voice_ref, request_base_),
                 request_json,
                 model.accepts_language)));
     }

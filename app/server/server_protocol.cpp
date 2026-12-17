@@ -17,6 +17,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <iomanip>
 #include <limits>
@@ -1694,6 +1695,92 @@ resolve_model_embeddings_dir(const std::filesystem::path &model_path) {
       ? model_path.parent_path()
       : model_path;
   return base_dir / "embeddings";
+}
+
+namespace {
+
+// A batch request's voice_ref given as a file path, as a key naming the file's current contents: same path, size
+// and write time, same reference. Empty when voice_ref is absent, not a path, or the file can't be stat'ed.
+std::string batch_voice_ref_key(const Value &request_json, const std::filesystem::path &base_dir) {
+  const auto *voice_ref = request_json.find("voice_ref");
+  if (voice_ref == nullptr || voice_ref->is_null()) {
+    return {};
+  }
+  std::string path_text;
+  if (voice_ref->is_string()) {
+    path_text = voice_ref->as_string();
+  } else if (voice_ref->is_object()) {
+    const auto *type = voice_ref->find("type");
+    const auto *path = voice_ref->find("path");
+    if (type != nullptr && type->is_string() && type->as_string() == "path" &&
+        path != nullptr && path->is_string()) {
+      path_text = path->as_string();
+    }
+  }
+  if (path_text.empty()) {
+    return {};
+  }
+  std::filesystem::path path(path_text);
+  if (!path.is_absolute()) {
+    path = base_dir / path;
+  }
+  std::error_code ec;
+  const auto size = std::filesystem::file_size(path, ec);
+  if (ec) {
+    return {};
+  }
+  const auto written = std::filesystem::last_write_time(path, ec);
+  if (ec) {
+    return {};
+  }
+  return "voice_ref:" + path.lexically_normal().string() + "|" + std::to_string(size) + "|" +
+         std::to_string(static_cast<long long>(written.time_since_epoch().count()));
+}
+
+} // namespace
+
+std::string shared_batch_voice_ref(const Value::Array &entries, std::string_view family,
+                                   const std::filesystem::path &base_dir) {
+  if (family != "fish_audio") {
+    return {};
+  }
+  std::string shared;
+  for (const auto &request_json : entries) {
+    if (!request_json.is_object() || request_json.find("voice_id") != nullptr ||
+        request_json.find("voice") != nullptr) {
+      return {};
+    }
+    const auto key = batch_voice_ref_key(request_json, base_dir);
+    if (key.empty() || (!shared.empty() && key != shared)) {
+      return {};
+    }
+    shared = key;
+  }
+  return shared;
+}
+
+engine::runtime::TaskRequest build_batch_request(const Value &request_json, bool first,
+                                                 const std::string &shared_voice_ref,
+                                                 const std::filesystem::path &base_dir) {
+  if (shared_voice_ref.empty()) {
+    return minitts::cli::build_request_from_json(request_json, base_dir);
+  }
+  engine::runtime::TaskRequest request;
+  if (first) {
+    request = minitts::cli::build_request_from_json(request_json, base_dir);
+  } else {
+    auto fields = request_json.as_object();
+    fields.erase("voice_ref");
+    request = minitts::cli::build_request_from_json(Value::make_object(std::move(fields)), base_dir);
+  }
+  if (!request.voice.has_value()) {
+    request.voice = engine::runtime::VoiceCondition{};
+  }
+  if (!request.voice->speaker.has_value()) {
+    request.voice->speaker = engine::runtime::VoiceReference{};
+  }
+  request.voice->speaker->cached_voice_id = shared_voice_ref;
+  return request;
 }
 
 } // namespace minitts::server
