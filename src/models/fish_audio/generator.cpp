@@ -301,6 +301,10 @@ void FishAudioGenerator::set_kv_cache_type(ggml_type type) {
     ar_->set_kv_cache_type(type);
 }
 
+void FishAudioGenerator::set_shared_prefix(bool enabled) {
+    ar_->set_shared_prefix(enabled);
+}
+
 void FishAudioGenerator::set_codec_window_frames(int64_t frames) {
     if (frames < 0) {
         throw std::runtime_error("Fish Audio codec_window_frames must be zero or positive");

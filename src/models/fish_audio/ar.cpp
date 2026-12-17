@@ -861,6 +861,20 @@ struct FishBatchedDecoderOutputs {
     core::TensorValue logits;
 };
 
+// The prompt prefix every lane of a batch shares (the voice reference), once for all lanes, in the layouts
+// modules::DecoderBatchedSharedPrefixLayer wants; built from the PrefixKVCache. Each lane's cache then starts with
+// `group` rows that stand for it instead of a copy of the prefix (fish_audio.shared_prefix).
+struct FishSharedPrefixKV {
+    uint64_t source_generation = 0;  // the PrefixKVCache it was built from
+    int64_t prefix_steps = 0;
+    int64_t group = 0;               // query heads per KV head: rows each lane keeps for the prefix
+    std::unique_ptr<ggml_context, GgmlContextDeleter> ctx;
+    ggml_backend_buffer_ptr buffer;
+    std::vector<core::TensorValue> keys;      // per layer, ggml ne [head_dim, prefix_steps, kv_heads] F16
+    std::vector<core::TensorValue> values_t;  // per layer, ggml ne [prefix_steps, head_dim, kv_heads] F16
+    core::TensorValue row_select;             // ggml ne [group, 1, heads, 1] F32
+};
+
 // The static decoder over [batch, 1, hidden] inputs, one KV lane per sequence ([batch, steps, heads, head_dim]
 // caches): the framework's batched decoder stack (DecoderHiddenModule::build_static_cache_tail_batched, per-lane
 // positions or one shared position, flattened per-lane cache slots and a [batch, 1, 1, steps] mask), then the same
@@ -877,7 +891,43 @@ FishBatchedDecoderOutputs build_fish_static_decoder_batched(
     const runtime::TransformerBatchedKVCache & cache,
     bool norm_fastlayer_input,
     int64_t lm_row_begin = 0,
-    int64_t lm_rows = -1) {
+    int64_t lm_rows = -1,
+    const FishSharedPrefixKV * shared_prefix = nullptr) {
+    if (shared_prefix != nullptr) {
+        // The same stack as DecoderHiddenModule::build_static_cache_tail_batched, with the shared prefix attended
+        // in every layer. The [batch, 1, 1, steps] mask becomes a per-head mask once per step; each layer writes
+        // its prefix rows into it (see modules::DecoderBatchedSharedPrefixLayer).
+        const int64_t batch = input.shape.dims[0];
+        const int64_t heads = config.stack.num_attention_heads;
+        const int64_t steps = attention_mask.tensor->ne[0];
+        if (shared_prefix->keys.size() != weights.stack.layers.size() ||
+            shared_prefix->values_t.size() != weights.stack.layers.size()) {
+            throw std::runtime_error("Fish Audio shared prefix layer count mismatch");
+        }
+        core::TensorValue head_mask = core::wrap_tensor(
+            ggml_repeat_4d(ctx.ggml, attention_mask.tensor, steps, 1, heads, batch),
+            core::TensorShape::from_dims({batch, heads, 1, steps}),
+            GGML_TYPE_F16);
+        const modules::DecoderLayerModule layer_module(modules::decoder_layer_config_from_stack(config.stack));
+        auto x = input;
+        for (size_t layer = 0; layer < weights.stack.layers.size(); ++layer) {
+            modules::DecoderBatchedSharedPrefixLayer layer_prefix{
+                shared_prefix->keys[layer],
+                shared_prefix->values_t[layer],
+                shared_prefix->row_select,
+                &head_mask,
+            };
+            auto out = layer_module.build_with_static_cache_tail_batched(
+                ctx, graph, x, positions, weights.stack.layers[layer], cache.key_tensor(layer),
+                cache.value_tensor(layer), cache_slot, attention_mask, &layer_prefix);
+            x = out.output;
+        }
+        auto hidden = modules::RMSNormModule({config.stack.hidden_size, config.stack.rms_norm_eps, true, false, false,
+                                              false, config.stack.activation_cast.norm_intermediate_type})
+                          .build(ctx, x, weights.final_norm);
+        auto logits = build_fish_lm_head(ctx, hidden, weights, config, lm_row_begin, lm_rows);
+        return {norm_fastlayer_input ? hidden : x, logits};
+    }
     modules::DecoderHiddenConfig hidden_config;
     hidden_config.stack = config.stack;
     hidden_config.static_cache_type = cache.key_tensor(0).type;
@@ -1009,6 +1059,7 @@ public:
         batch_fast_graph_.reset();
 #endif
         prefill_graph_.reset();
+        shared_prefix_.reset();
         prefix_cache_.reset();
         step_graph_.reset();
         fast_graph_.reset();
@@ -1103,6 +1154,10 @@ public:
         kv_cache_type_ = (type == GGML_TYPE_Q8_0) ? GGML_TYPE_Q8_0 : GGML_TYPE_F16;
     }
 
+    void set_shared_prefix(bool enabled) {
+        shared_prefix_enabled_ = enabled;
+    }
+
     // Continuous native batching: up to `max_batch_` simultaneous GPU lanes (power-of-two CUDA graph buckets).
     // Any number of prompts >= 2 can be supplied; as soon as a lane retires (im_end or max_new_tokens), it emits its
     // codes via on_done(req_idx, codes) and immediately prefills the next queued prompt into that lane (reusing the
@@ -1139,7 +1194,6 @@ public:
         const size_t num_slots = static_cast<size_t>(std::min<int64_t>(batch, static_cast<int64_t>(total)));
 
         std::vector<int64_t> max_new_tokens(total, 0);
-        int64_t capacity = 0;
         for (size_t i = 0; i < total; ++i) {
             const auto & prompt = prompts[i];
             if (!supports_batch(options[i])) {
@@ -1153,7 +1207,26 @@ public:
             if (max_new_tokens[i] <= 0) {
                 throw std::runtime_error("Fish Audio prompt leaves no room for generated tokens");
             }
-            capacity = std::max(capacity, prompt.steps + max_new_tokens[i]);
+        }
+
+        // Share KV prefill across lanes (and across batches) for any common prompt prefix (e.g. voice reference).
+        // With fish_audio.shared_prefix the lanes do not hold a copy of it either (see FishSharedPrefixKV).
+        const int64_t shared_prefix = common_prefix_steps(prompts);
+        const PrefixKVCache * active_prefix = nullptr;
+        if (shared_prefix >= 16) {
+            active_prefix = ensure_prefix_cache(prompts[0], shared_prefix, profile);
+        }
+        const FishSharedPrefixKV * shared_kv = nullptr;
+        if (active_prefix != nullptr && shared_prefix_enabled_ &&
+            core::uses_ggml_cuda_or_hip_backend(runtime_->backend_type())) {
+            shared_kv = ensure_shared_prefix(*active_prefix, profile);
+        }
+        // Rows of a prompt not held in its lane, and rows a lane keeps before its own.
+        const int64_t lane_skip = shared_kv != nullptr ? shared_kv->prefix_steps : 0;
+        const int64_t lane_lead = shared_kv != nullptr ? shared_kv->group : 0;
+        int64_t capacity = 0;
+        for (size_t i = 0; i < total; ++i) {
+            capacity = std::max(capacity, prompts[i].steps - lane_skip + lane_lead + max_new_tokens[i]);
         }
         // Pad the attention extent to the CUDA flash-attention KQ stride (256): ggml only picks the vector kernel
         // (reads a Q8_0 cache directly) and the GQA-packed MMA kernel when K->ne[1] % 256 == 0. Otherwise every
@@ -1161,18 +1234,11 @@ public:
         // in every layer. The extra rows stay masked.
         constexpr int64_t kAttentionStepAlign = 256;
         capacity = (capacity + kAttentionStepAlign - 1) / kAttentionStepAlign * kAttentionStepAlign;
-        ensure_batch_graphs(batch, capacity, profile);
+        ensure_batch_graphs(batch, capacity, shared_kv, profile);
         auto & step = *batch_step_graph_;
         step.reset();
         for (int64_t lane = static_cast<int64_t>(num_slots); lane < batch; ++lane) {
             step.set_lane_prefilled(lane, 0);
-        }
-
-        // Share KV prefill across lanes (and across batches) for any common prompt prefix (e.g. voice reference).
-        const int64_t shared_prefix = common_prefix_steps(prompts);
-        const PrefixKVCache * active_prefix = nullptr;
-        if (shared_prefix >= 16) {
-            active_prefix = ensure_prefix_cache(prompts[0], shared_prefix, profile);
         }
 
         // One allocator for every lane prefill of this batch: its buffer is reused, so a refill does not
@@ -1249,10 +1315,12 @@ public:
                         step.prefill_target_cache(static_cast<int64_t>(lane)),
                         active_prefix,
                         prefill_allocator.get(),
-                        &prefill_constants);
+                        &prefill_constants,
+                        shared_kv != nullptr ? lane_lead : -1,
+                        shared_kv == nullptr);
                     profile.graph_build_prefill_ms += engine::debug::elapsed_ms(timing_start, Clock::now());
                     auto out = prefill.run(embeddings, profile);
-                    step.set_lane_prefilled(static_cast<int64_t>(lane), prompt.steps);
+                    step.set_lane_prefilled(static_cast<int64_t>(lane), prompt.steps - lane_skip + lane_lead);
 
                     slow_logits[lane] = std::move(out.forward.logits);
                     std::copy(out.forward.hidden.begin(), out.forward.hidden.end(),
@@ -1410,7 +1478,9 @@ private:
             FishPrefillCacheTarget target_cache,
             const PrefixKVCache * prefix_cache = nullptr,
             ggml_gallocr_t shared_allocator = nullptr,
-            core::ConstantTensorCache * shared_constants = nullptr)
+            core::ConstantTensorCache * shared_constants = nullptr,
+            int64_t suffix_row = -1,
+            bool copy_prefix = true)
             : runtime_(std::move(runtime)),
               steps_(steps),
               target_cache_(std::move(target_cache)),
@@ -1422,6 +1492,9 @@ private:
                 throw std::runtime_error("Fish Audio prefill target cache layer count mismatch");
             }
             const int64_t prefix_steps = (prefix_cache != nullptr) ? prefix_cache->steps : 0;
+            // Where the prompt's own rows go in the target cache: after the copied prefix, or (shared prefix) after
+            // the rows a lane keeps for it.
+            const int64_t own_row = suffix_row >= 0 ? suffix_row : prefix_steps;
             ggml_init_params params{runtime_->graph_arena_bytes(), nullptr, true};
             ctx_.reset(ggml_init(params));
             if (ctx_ == nullptr) {
@@ -1477,7 +1550,7 @@ private:
                 if (!layer.key.has_value() || !layer.value.has_value()) {
                     throw std::runtime_error("Fish Audio prefill decoder did not produce K/V state");
                 }
-                if (prefix_steps > 0) {
+                if (prefix_steps > 0 && copy_prefix) {
                     auto key_prefix_dest = runtime::view_transformer_kv_cache_steps(
                         ctx,
                         target_cache_.keys[layer_index],
@@ -1512,7 +1585,7 @@ private:
                 auto key_dest = runtime::view_transformer_kv_cache_steps(
                     ctx,
                     target_cache_.keys[layer_index],
-                    prefix_steps,
+                    own_row,
                     steps_,
                     config.n_local_heads,
                     config.head_dim,
@@ -1522,7 +1595,7 @@ private:
                 auto value_dest = runtime::view_transformer_kv_cache_steps(
                     ctx,
                     target_cache_.values[layer_index],
-                    prefix_steps,
+                    own_row,
                     steps_,
                     config.n_local_heads,
                     config.head_dim,
@@ -2227,15 +2300,25 @@ private:
             std::vector<float> hidden;  // [batch, dim]
         };
 
+        // shared_prefix: null, or the batch's shared prompt prefix; each lane's cache then holds its `group` rows for
+        // the prefix and its own rows, and a lane length counts those rows (see set_lane_prefilled).
         BatchStepGraph(
             std::shared_ptr<const FishDualARWeightsRuntime> runtime,
             int64_t batch,
             int64_t capacity,
-            ggml_type cache_type)
+            ggml_type cache_type,
+            const FishSharedPrefixKV * shared_prefix = nullptr)
             : runtime_(std::move(runtime)),
               batch_(batch),
               capacity_(capacity),
-              cache_type_(cache_type) {
+              cache_type_(cache_type),
+              shared_prefix_(shared_prefix) {
+            if (shared_prefix_ != nullptr) {
+                shared_generation_ = shared_prefix_->source_generation;
+                // A lane row r >= group holds position r - group + prefix_steps.
+                position_shift_ = shared_prefix_->prefix_steps - shared_prefix_->group;
+                lead_rows_ = shared_prefix_->group;
+            }
             ggml_init_params state_params{8ull * 1024ull * 1024ull, nullptr, true};
             state_ctx_.reset(ggml_init(state_params));
             if (state_ctx_ == nullptr) {
@@ -2293,6 +2376,8 @@ private:
         int64_t attention_steps() const noexcept { return attention_steps_; }
         int64_t lm_row_begin() const noexcept { return lm_row_begin_; }
         int64_t lm_rows() const noexcept { return lm_rows_; }
+        const FishSharedPrefixKV * shared_prefix() const noexcept { return shared_prefix_; }
+        uint64_t shared_generation() const noexcept { return shared_generation_; }
 
         FishPrefillCacheTarget prefill_target_cache(int64_t lane) const {
             FishPrefillCacheTarget out;
@@ -2357,8 +2442,9 @@ private:
                 if (active[i] && valid[i] >= attention_steps_) {
                     throw std::runtime_error("Fish Audio batched step cache exceeds capacity");
                 }
-                const int64_t row = std::min(valid[i], attention_steps_ - 1);
-                positions_host_[i] = static_cast<int32_t>(ends[i]);
+                // Never write a lane's prefix rows: their keys must stay zero (an empty lane has valid 0).
+                const int64_t row = std::min(std::max(valid[i], lead_rows_), attention_steps_ - 1);
+                positions_host_[i] = static_cast<int32_t>(ends[i] + position_shift_);
                 slots_host_[i] = static_cast<int32_t>(lane * capacity_ + row);
                 if (active[i]) {
                     const size_t at = static_cast<size_t>(lane * attention_steps_ + row);
@@ -2434,7 +2520,8 @@ private:
                 cache_,
                 assets.config.norm_fastlayer_input,
                 lm_row_begin_,
-                lm_rows_);
+                lm_rows_,
+                shared_prefix_);
             ggml_set_output(decoder.hidden.tensor);
             ggml_set_output(decoder.logits.tensor);
             ggml_build_forward_expand(graph, decoder.logits.tensor);
@@ -2458,6 +2545,10 @@ private:
         int64_t batch_ = 0;
         int64_t capacity_ = 0;
         ggml_type cache_type_ = GGML_TYPE_F16;
+        const FishSharedPrefixKV * shared_prefix_ = nullptr;  // owned by the runtime, rebuilt with this graph
+        uint64_t shared_generation_ = 0;
+        int64_t position_shift_ = 0;
+        int64_t lead_rows_ = 0;
         int64_t attention_steps_ = 0;
         int64_t lm_row_begin_ = 0;
         int64_t lm_rows_ = 0;
@@ -2671,7 +2762,8 @@ private:
         bool active = false;
     };
 
-    void ensure_batch_graphs(int64_t batch, int64_t capacity, FishARProfile & profile) {
+    void ensure_batch_graphs(
+        int64_t batch, int64_t capacity, const FishSharedPrefixKV * shared, FishARProfile & profile) {
         if (!batch_fast_graph_ || batch_fast_graph_->batch() != batch) {
             const auto build_start = Clock::now();
             batch_fast_graph_.reset();
@@ -2682,11 +2774,14 @@ private:
             (kv_cache_type_ == GGML_TYPE_Q8_0 && core::uses_ggml_cuda_or_hip_backend(runtime_->backend_type()))
                 ? GGML_TYPE_Q8_0
                 : fish_kv_cache_type(runtime_->backend_type());
-        if (!batch_step_graph_ || batch_step_graph_->batch() != batch ||
+        const bool shared_changed = batch_step_graph_ &&
+            (batch_step_graph_->shared_prefix() != shared ||
+             (shared != nullptr && batch_step_graph_->shared_generation() != shared->source_generation));
+        if (!batch_step_graph_ || batch_step_graph_->batch() != batch || shared_changed ||
             batch_step_graph_->capacity() < capacity || batch_step_graph_->cache_type() != desired_cache_type) {
             const auto build_start = Clock::now();
             batch_step_graph_.reset();
-            batch_step_graph_ = std::make_unique<BatchStepGraph>(runtime_, batch, capacity, desired_cache_type);
+            batch_step_graph_ = std::make_unique<BatchStepGraph>(runtime_, batch, capacity, desired_cache_type, shared);
             profile.graph_build_step_ms += engine::debug::elapsed_ms(build_start, Clock::now());
         }
         if (batch_step_graph_->attention_steps() != capacity) {
@@ -2831,7 +2926,90 @@ private:
         profile.graph_build_prefill_ms += engine::debug::elapsed_ms(timing_start, Clock::now());
         (void) prefill.run(embeddings, profile);
         prefix_cache_ = std::move(cache);
+        ++prefix_generation_;
         return prefix_cache_.get();
+    }
+
+    // The batch's shared prefix once for all lanes (FishSharedPrefixKV): keys [head_dim, steps, kv_heads] and
+    // transposed values [steps, head_dim, kv_heads] in F16, copied from the PrefixKVCache once per prefix.
+    const FishSharedPrefixKV * ensure_shared_prefix(const PrefixKVCache & prefix, FishARProfile & profile) {
+        if (shared_prefix_ && shared_prefix_->source_generation == prefix_generation_ &&
+            shared_prefix_->prefix_steps == prefix.steps) {
+            return shared_prefix_.get();
+        }
+        shared_prefix_.reset();
+        const auto build_start = Clock::now();
+        const auto & text = runtime_->assets().config.text;
+        const int64_t dim = text.head_dim;
+        const int64_t kv_heads = text.n_local_heads;
+        const int64_t heads = text.n_head;
+        const int64_t steps = prefix.steps;
+        const size_t layers = prefix.keys.size();
+        if (kv_heads <= 0 || heads % kv_heads != 0 || prefix.values.size() != layers ||
+            layers != runtime_->weights().slow_layers.size()) {
+            throw std::runtime_error("Fish Audio shared prefix needs whole query-head groups and every layer");
+        }
+        auto shared = std::make_unique<FishSharedPrefixKV>();
+        shared->source_generation = prefix_generation_;
+        shared->prefix_steps = steps;
+        shared->group = heads / kv_heads;
+        shared->ctx.reset(ggml_init({ggml_tensor_overhead() * (2 * layers + 4), nullptr, true}));
+        if (shared->ctx == nullptr) {
+            throw std::runtime_error("failed to initialize Fish Audio shared prefix context");
+        }
+        for (size_t layer = 0; layer < layers; ++layer) {
+            shared->keys.push_back(core::wrap_tensor(
+                ggml_new_tensor_3d(shared->ctx.get(), GGML_TYPE_F16, dim, steps, kv_heads),
+                core::TensorShape::from_dims({kv_heads, steps, dim}),
+                GGML_TYPE_F16));
+            shared->values_t.push_back(core::wrap_tensor(
+                ggml_new_tensor_3d(shared->ctx.get(), GGML_TYPE_F16, steps, dim, kv_heads),
+                core::TensorShape::from_dims({kv_heads, dim, steps}),
+                GGML_TYPE_F16));
+        }
+        shared->row_select = core::wrap_tensor(
+            ggml_new_tensor_4d(shared->ctx.get(), GGML_TYPE_F32, shared->group, 1, heads, 1),
+            core::TensorShape::from_dims({1, heads, 1, shared->group}),
+            GGML_TYPE_F32);
+        shared->buffer.reset(ggml_backend_alloc_ctx_tensors(shared->ctx.get(), runtime_->backend()));
+        if (shared->buffer == nullptr) {
+            throw std::runtime_error("failed to allocate Fish Audio shared prefix tensors");
+        }
+        std::vector<float> select(static_cast<size_t>(shared->group * heads));
+        for (int64_t head = 0; head < heads; ++head) {
+            for (int64_t row = 0; row < shared->group; ++row) {
+                select[static_cast<size_t>(head * shared->group + row)] =
+                    row == head % shared->group ? 0.0F : -std::numeric_limits<float>::infinity();
+            }
+        }
+        ggml_backend_tensor_set(shared->row_select.tensor, select.data(), 0, select.size() * sizeof(float));
+
+        // The prefix cache is ggml ne [head_dim, kv_heads, steps, 1]: permute into the shared layouts.
+        const size_t nodes = 4 * layers + 16;
+        std::unique_ptr<ggml_context, GgmlContextDeleter> copy_ctx(ggml_init(
+            {ggml_tensor_overhead() * nodes * 2 + ggml_graph_overhead_custom(nodes, false), nullptr, true}));
+        if (copy_ctx == nullptr) {
+            throw std::runtime_error("failed to initialize Fish Audio shared prefix copy context");
+        }
+        ggml_cgraph * graph = ggml_new_graph_custom(copy_ctx.get(), nodes, false);
+        for (size_t layer = 0; layer < layers; ++layer) {
+            ggml_tensor * key = ggml_permute(copy_ctx.get(), prefix.keys[layer].tensor, 0, 2, 1, 3);
+            ggml_tensor * value = ggml_permute(copy_ctx.get(), prefix.values[layer].tensor, 1, 2, 0, 3);
+            ggml_build_forward_expand(graph, ggml_cpy(copy_ctx.get(), key, shared->keys[layer].tensor));
+            ggml_build_forward_expand(graph, ggml_cpy(copy_ctx.get(), value, shared->values_t[layer].tensor));
+        }
+        ggml_gallocr_ptr allocator(ggml_gallocr_new(ggml_backend_get_default_buffer_type(runtime_->backend())));
+        if (allocator == nullptr || !ggml_gallocr_alloc_graph(allocator.get(), graph)) {
+            throw std::runtime_error("failed to allocate Fish Audio shared prefix copy graph");
+        }
+        if (core::compute_backend_graph(runtime_->backend(), graph, nullptr, "fish_audio.ar.shared_prefix") !=
+            GGML_STATUS_SUCCESS) {
+            throw std::runtime_error("Fish Audio shared prefix copy failed");
+        }
+        ggml_backend_synchronize(runtime_->backend());
+        profile.graph_build_prefill_ms += engine::debug::elapsed_ms(build_start, Clock::now());
+        shared_prefix_ = std::move(shared);
+        return shared_prefix_.get();
     }
 
     void ensure_prefill_graph(int64_t steps, FishARProfile & profile) {
@@ -3101,6 +3279,9 @@ private:
     sampling::TorchCudaSamplingPolicy sampling_policy_;
     std::unique_ptr<PrefillGraph> prefill_graph_;
     std::unique_ptr<PrefixKVCache> prefix_cache_;
+    uint64_t prefix_generation_ = 0;
+    std::unique_ptr<FishSharedPrefixKV> shared_prefix_;
+    bool shared_prefix_enabled_ = true;
     std::unique_ptr<StepGraph> step_graph_;
     std::unique_ptr<FastGraph> fast_graph_;
 #ifdef ENGINE_HAS_HIP_FISH_FAST_SAMPLER
@@ -3149,6 +3330,10 @@ int64_t FishAudioDualARRuntime::max_batch() const noexcept {
 
 void FishAudioDualARRuntime::set_kv_cache_type(ggml_type type) {
     impl_->set_kv_cache_type(type);
+}
+
+void FishAudioDualARRuntime::set_shared_prefix(bool enabled) {
+    impl_->set_shared_prefix(enabled);
 }
 
 bool FishAudioDualARRuntime::supports_batch(const FishAudioGenerationOptions & options) const {

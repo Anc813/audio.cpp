@@ -53,6 +53,7 @@ public:
     // Offline decode window in codec frames; 0 decodes the whole generation in one graph.
     void set_max_batch(int64_t max_batch);
     void set_kv_cache_type(ggml_type type);
+    void set_shared_prefix(bool enabled);
     void set_codec_window_frames(int64_t frames);
     // Decode offline windows on a worker while the AR model generates (needs a window). In generate_batch() the
     // worker decodes each finished sequence while the batched steps go on (with or without a window).

@@ -988,7 +988,8 @@ DecoderLayerOutputs DecoderLayerModule::build_with_static_cache_tail_batched(
     const core::TensorValue & cache_key,
         const core::TensorValue & cache_value,
         const core::TensorValue & cache_slot,
-        const core::TensorValue & attention_mask) const {
+        const core::TensorValue & attention_mask,
+        const DecoderBatchedSharedPrefixLayer * shared_prefix) const {
     (void)graph;
     validate_sequence_input(input, config_.hidden_size, "input");
     if (input.shape.dims[0] <= 0 || input.shape.dims[1] != 1) {
@@ -1049,7 +1050,87 @@ DecoderLayerOutputs DecoderLayerModule::build_with_static_cache_tail_batched(
         attention_value_cache = activation_cast(ctx, attention_value_cache, config_.activation_cast);
     }
 
-    const int64_t attention_steps = attention_mask.shape.last_dim();
+    core::TensorValue step_mask = attention_mask;
+    if (shared_prefix != nullptr) {
+        // See DecoderBatchedSharedPrefixLayer. Rows of the scores are (g, lane, kv head), g = query head % group.
+        if (shared_prefix->head_mask == nullptr || kv_repeats < 1 ||
+            (config_.activation_cast.enabled && config_.activation_cast.after_static_cache_update)) {
+            throw std::runtime_error("Qwen decoder shared prefix needs a head mask and no cache activation cast");
+        }
+        ggml_context * g = ctx.ggml;
+        const int64_t batch = input.shape.dims[0];
+        const int64_t group = kv_repeats;
+        const int64_t kv_heads = config_.num_key_value_heads;
+        const int64_t heads = config_.num_attention_heads;
+        const int64_t prefix_steps = shared_prefix->key.tensor->ne[1];
+        const int64_t rows = group * batch * kv_heads;
+        const float scale = config_.attention_scale.value_or(1.0F / std::sqrt(static_cast<float>(dim)));
+        ggml_tensor * mask_full = shared_prefix->head_mask->tensor;
+        if (shared_prefix->key.tensor->ne[0] != dim || shared_prefix->key.tensor->ne[2] != kv_heads ||
+            shared_prefix->value_t.tensor->ne[0] != prefix_steps || shared_prefix->value_t.tensor->ne[1] != dim ||
+            mask_full->ne[2] != heads || mask_full->ne[3] != batch ||
+            cache_value.tensor->ne[0] != dim || cache_value.tensor->ne[1] != kv_heads) {
+            throw std::runtime_error("Qwen decoder shared prefix tensor shapes do not match the layer");
+        }
+
+        // q: ggml ne [dim, heads, 1, batch] -> [dim, group, kv_heads, batch] -> [dim, group, batch, kv_heads].
+        ggml_tensor * qg = ggml_is_contiguous(q.tensor) ? q.tensor : ggml_cont(g, q.tensor);
+        qg = ggml_reshape_4d(g, qg, dim, group, kv_heads, batch);
+        qg = ggml_cont(g, ggml_permute(g, qg, 0, 1, 3, 2));
+        qg = ggml_reshape_3d(g, qg, dim, group * batch, kv_heads);
+        // One product per KV head for every lane and query head: the prefix keys are read once.
+        ggml_tensor * scores = ggml_mul_mat(g, shared_prefix->key.tensor, qg);  // [prefix, group*batch, kv_heads]
+        ggml_mul_mat_set_prec(scores, GGML_PREC_F32);
+        ggml_tensor * probs = ggml_soft_max_ext(g, scores, nullptr, scale, 0.0F);
+        // log-sum-exp of the scaled scores, exactly and without overflow: lse = scale * s_max - log(p_max), where
+        // p_max >= 1 / prefix is the softmax at the argmax.
+        ggml_tensor * best = ggml_argmax(g, ggml_reshape_2d(g, scores, prefix_steps, rows));  // [rows] I32
+        best = ggml_reshape_2d(g, best, 1, rows);
+        ggml_tensor * top_score = ggml_get_rows(g, ggml_reshape_3d(g, scores, 1, prefix_steps, rows), best);
+        ggml_tensor * top_prob = ggml_get_rows(g, ggml_reshape_3d(g, probs, 1, prefix_steps, rows), best);
+        ggml_tensor * lse = ggml_sub(g, ggml_scale(g, top_score, scale), ggml_log(g, top_prob));  // [1, 1, rows]
+        // Prefix output, normalised: [dim, group*batch, kv_heads].
+        ggml_tensor * prefix_out = ggml_mul_mat(g, shared_prefix->value_t.tensor, probs);
+        ggml_mul_mat_set_prec(prefix_out, GGML_PREC_F32);
+
+        // Values of rows [0, group): cache ggml ne [dim, kv_heads, steps, batch], row g of KV head h holds the
+        // output of query head h*group + g.
+        prefix_out = ggml_reshape_4d(g, prefix_out, dim, group, batch, kv_heads);
+        prefix_out = ggml_cont(g, ggml_permute(g, prefix_out, 0, 2, 3, 1));  // [dim, kv_heads, group, batch]
+        ggml_tensor * value_rows = ggml_view_4d(
+            g, attention_value_cache.tensor, dim, kv_heads, group, batch,
+            attention_value_cache.tensor->nb[1], attention_value_cache.tensor->nb[2],
+            attention_value_cache.tensor->nb[3], 0);
+        ggml_tensor * value_written = ggml_cpy(g, prefix_out, value_rows);
+        // The whole cache again, now depending on the write, for the attention below.
+        attention_value_cache = core::wrap_tensor(
+            ggml_view_4d(
+                g, value_written, attention_value_cache.tensor->ne[0], attention_value_cache.tensor->ne[1],
+                attention_value_cache.tensor->ne[2], attention_value_cache.tensor->ne[3],
+                attention_value_cache.tensor->nb[1], attention_value_cache.tensor->nb[2],
+                attention_value_cache.tensor->nb[3], 0),
+            attention_value_cache.shape,
+            attention_value_cache.type);
+
+        // Mask rows [0, group): lse on the head's own row, -inf on the others. lse rows are (g, lane, kv head);
+        // the mask wants head = kv_head * group + g, then lane.
+        lse = ggml_reshape_3d(g, lse, group, batch, kv_heads);
+        lse = ggml_cont(g, ggml_permute(g, lse, 0, 2, 1, 3));  // [group, kv_heads, batch]
+        lse = ggml_reshape_4d(g, lse, 1, 1, heads, batch);
+        ggml_tensor * row_logits = ggml_add(
+            g, ggml_repeat_4d(g, shared_prefix->row_select.tensor, group, 1, heads, batch), lse);  // [group, 1, heads, batch]
+        ggml_tensor * mask_rows = ggml_view_4d(
+            g, mask_full, group, 1, heads, batch, mask_full->nb[1], mask_full->nb[2], mask_full->nb[3], 0);
+        ggml_tensor * mask_written = ggml_cpy(g, row_logits, mask_rows);
+        ggml_tensor * mask_out = ggml_view_4d(
+            g, mask_written, mask_full->ne[0], mask_full->ne[1], mask_full->ne[2], mask_full->ne[3],
+            mask_full->nb[1], mask_full->nb[2], mask_full->nb[3], 0);
+        step_mask = core::wrap_tensor(
+            mask_out, core::TensorShape::from_dims({batch, heads, 1, mask_full->ne[0]}), GGML_TYPE_F16);
+        *shared_prefix->head_mask = step_mask;
+    }
+
+    const int64_t attention_steps = step_mask.shape.last_dim();
     if (attention_steps < cache_key.shape.dims[1]) {
         attention_key_cache = SliceModule({1, 0, attention_steps}).build(ctx, attention_key_cache);
         attention_value_cache = SliceModule({1, 0, attention_steps}).build(ctx, attention_value_cache);
@@ -1078,13 +1159,13 @@ DecoderLayerOutputs DecoderLayerModule::build_with_static_cache_tail_batched(
             attention_scale,
             config_.num_attention_heads,
             config_.num_key_value_heads,
-            attention_mask);
+            step_mask);
     } else if (!allow_flash ||
                config_.runtime.attention.static_mode == DecoderAttentionMode::ManualRepeat ||
                config_.runtime.attention.static_mode == DecoderAttentionMode::ManualRepeatThenGroupedQuery) {
         k_heads = repeat_kv_heads(ctx, k_heads, kv_repeats);
         v_heads = repeat_kv_heads(ctx, v_heads, kv_repeats);
-        context = attention_from_heads(ctx, q_heads, k_heads, v_heads, attention_scale, attention_mask);
+        context = attention_from_heads(ctx, q_heads, k_heads, v_heads, attention_scale, step_mask);
     } else if (config_.runtime.attention.static_mode == DecoderAttentionMode::FlashGroupedViewKV) {
         context = flash_attention_from_grouped_heads_view_kv(
             ctx,
@@ -1092,7 +1173,7 @@ DecoderLayerOutputs DecoderLayerModule::build_with_static_cache_tail_batched(
             k_heads,
             v_heads,
             attention_scale,
-            attention_mask,
+            step_mask,
             config_.attention_precision);
     } else {
         k_heads = core::wrap_tensor(ggml_cont(ctx.ggml, k_heads.tensor), k_heads.shape, k_heads.type);
@@ -1103,7 +1184,7 @@ DecoderLayerOutputs DecoderLayerModule::build_with_static_cache_tail_batched(
             k_heads,
             v_heads,
             attention_scale,
-            attention_mask,
+            step_mask,
             config_.attention_precision);
     }
     if (config_.activation_cast.enabled && config_.activation_cast.after_attention) {

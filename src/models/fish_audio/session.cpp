@@ -438,6 +438,9 @@ FishAudioSession::FishAudioSession(
     if (const auto value = runtime::find_option(options.options, {"fish_audio.codec_overlap"})) {
         generator_->set_codec_overlap(runtime::parse_bool_option(*value, "fish_audio.codec_overlap"));
     }
+    if (const auto value = runtime::find_option(options.options, {"fish_audio.shared_prefix"})) {
+        generator_->set_shared_prefix(runtime::parse_bool_option(*value, "fish_audio.shared_prefix"));
+    }
     const auto reference_dir = runtime::find_option(options.options, {"fish_audio.reference_cache_dir"}).value_or("");
     if (!reference_dir.empty()) {
         try {

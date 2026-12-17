@@ -154,6 +154,23 @@ struct DecoderLayerWeights {
     std::array<std::optional<core::TensorValue>, 4> attention_input_factors{};
 };
 
+// A prompt prefix every lane of a batched static-cache step shares (a voice reference), held once instead of
+// copied into each lane's cache. Each lane's cache starts with `group` rows (group = query heads per KV head) whose
+// keys are zero; the lane's own rows follow. For one layer the step attends to the prefix with one matrix product
+// for all lanes and an exact softmax, then writes, per query head, the prefix output into the value of its row and
+// the prefix log-sum-exp into a per-head mask on that row (0 logit + mask). The lane attention then gives the exact
+// softmax over prefix + lane rows: the row stands for the whole prefix with weight exp(lse) and value the prefix
+// output. Each query head sees only its own row; the mask hides the other group - 1.
+struct DecoderBatchedSharedPrefixLayer {
+    core::TensorValue key;      // ggml ne [head_dim, prefix_steps, kv_heads], contiguous F16
+    core::TensorValue value_t;  // ggml ne [prefix_steps, head_dim, kv_heads], contiguous F16 (transposed values)
+    // ggml ne [group, 1, num_heads, 1] F32: 0 where row == head % group, -inf elsewhere.
+    core::TensorValue row_select;
+    // In: the step's per-head mask, ggml ne [attention_steps, 1, num_heads, batch] F16. Out: the same tensor with
+    // this layer's rows [0, group) written; the attention of the layer reads the returned tensor.
+    core::TensorValue * head_mask = nullptr;
+};
+
 struct DecoderLayerOutputs {
     core::TensorValue output;
     core::TensorValue key;
@@ -207,7 +224,8 @@ public:
         const core::TensorValue & cache_key,
         const core::TensorValue & cache_value,
         const core::TensorValue & cache_slot,
-        const core::TensorValue & attention_mask) const;
+        const core::TensorValue & attention_mask,
+        const DecoderBatchedSharedPrefixLayer * shared_prefix = nullptr) const;
 
     static const core::ModuleSchema & static_schema() noexcept;
 
